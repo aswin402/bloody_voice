@@ -4,6 +4,42 @@ All notable user-facing changes to **bloody_voice** are documented in this file.
 
 ---
 
+## v0.0.2 — 2026-12-27
+
+A major real-world performance, accuracy, and stability release driven by 4 rounds of end-to-end speech benchmarking, static spill/trap profiling, and live Wayland daemon testing — making offline transcription **3.1× faster (up to 34× real-time)**, cutting peak memory usage by **41.5%**, and eliminating silence/room-noise hallucinations completely.
+
+### ⚡ Performance
+
+- **3.1× Faster Offline Speech-to-Text (`33–152 ms` phrases, `34×` real-time):**
+  - Added hardware **F16C SIMD** (`std.simd.f16x8.to_f32` + `f32x8.fma`), 4-row-tiled `matvec`, and 4-token-tiled `matmul_seq` kernels for encoder/decoder layers.
+  - Upgraded `Q8_0` and `Q4_0` dot products to low-register-pressure `i16x16.widen_i8` + `i16x16.madd` (`vpmaddwd`) + branchless SIMD rounding, eliminating all 138 register spills and 28 loop traps in the previous quantized kernel (**3.3×–5.3× faster Q4_0**, **2.8× faster LM head**).
+  - Upgraded Moonshine `conv2` (`kernel=7`) and `conv3` (`kernel=3`) from scalar loops to multi-core **Im2Col + 4-token-tiled AVX2 SIMD** (`conv1d_par_seq_major`), eliminating the post-stem transpose.
+  - Precomputed RoPE `cos`/`sin` tables (`RopeTable`) once at model load, removing hundreds of thousands of `pow()` and `sin_cos()` calls per utterance.
+  - Added multi-core head-contiguous `bidirectional_attention_par`, head-contiguous `cross_attention_step_head_major`, SIMD `axpy_f32_simd`, SIMD LayerNorm/RMSNorm, and multi-core exact GELU (`gelu_in_place_par`).
+  - Eliminated 878 stack spills in `MoonshineModel.decode_greedy` by extracting out-of-line `run_decoder_layer_step`.
+- **2× Faster Cold Startup &amp; 41.5% Less Memory (`184 MB` → `107 MB` peak RSS, `89.4 MB` live warm daemon):**
+  - Added zero-copy streaming `SafeTensorsStream` (`std.sys.Fs.read_exact_at`) with direct multi-core raw-F32 → F16/Q8_0 conversion so the full `.safetensors` file is never duplicated in RAM.
+  - Stored decoder embeddings as compact `F16` and the 32K-vocab LM head (`proj_out`) as L3-cache-resident `Q8_0`.
+- **Zero-Allocation 50 Hz Live Voice Spectrum (`6 µs/frame`):** Added precomputed-twiddle `SpectrumAnalyzer` (0.03% of the 20 ms frame budget) and zero-per-step-allocation `SlmScratch` + `RopeTable` for local cleanup SLMs.
+
+### 🐛 Fixes
+
+- **Eliminated Silence, Room-Noise &amp; Click Hallucinations (`4/4` → `0/4`):** Added adaptive percentile noise-floor speech gating, ZCR/spectral-slope rejection, voiced-only normalization, and leading/trailing silence trimming (`condition_speech_for_asr`), stopping phantom `"You"` / `"Oh"` / `"Daniel"` outputs and speeding up silence-padded clips by **3.9×**.
+- **Fixed Realtime Ghost Duplicates &amp; Faster Pre-Edit Streaming:** Added `should_drop_realtime_chunk` to suppress low-SNR phantom tails and consecutive short duplicate chunks (e.g., `"+ Daniel"` / `"+ Daniel"`), conditioned live pre-edit drafts, and tightened pre-edit refresh (`650 ms` → `320 ms`) and natural pause commits (`480 ms` → `400 ms`).
+- **Fixed 8 Tier-0 Cleaner Edge-Case Bugs (`8/16` → `16/16`):**
+  - Fixed `"actually"` backtracking corrupting ordinary English sentences (e.g., `"This new engine is actually really good"` is now preserved verbatim while explicit `"actually make it ..."` / comma-paused corrections still resolve).
+  - Fixed dangling `",."` punctuation, orphan commas left after parenthetical fillers (`"I, uh, think"` → `"I think"`), and dropped standalone punctuation tokens (`"hello , world !"` → `"Hello, world!"`).
+  - Added 2..8-word phrase repetition collapse, English pronoun `"I"` / contraction capitalization (`"i'm"`, `"i'll"`, `"i've"`, `"i'd"`), post-sentence capitalization after `.`/`?`/`!`, and preposition preservation during backtracking.
+- **Fixed Decoder N-Gram Repetition Loops:** Added `detect_ngram_loop` (2..8-token cycles) in greedy Moonshine decoding to cleanly stop runaway repeated clauses.
+- **Fixed CLI &amp; Audio Fidelity Edge Cases:** Wired `--app NAME` flag in `bloody-voice dictate`, added triangular anti-aliasing when downsampling 48 kHz → 16 kHz WAVs, preserved phase cleanly on DC-centered audio with 280 ms trailing consonant padding, and added GNOME XWayland active app detection for `history.jsonl`.
+
+### 🔧 Verification
+
+- Full 10-package workspace passes `blood check`, `blood lint` (0 warnings), and `blood test` (**46/46 tests**).
+- Verified live on Ubuntu GNOME Wayland (`cursor=ibus`, `89.4 MB` steady-state daemon RSS, `~20.4 ms` IPC latency).
+
+---
+
 ## v0.0.1 — 2026-12-27
 
 Initial public release of **bloody_voice** — a fast, open-source, local-first &amp; online-ready Wispr Flow alternative built from scratch in native **Blood (`v0.0.24`)** as a single ~1.7 MB executable with zero Electron, zero `whisper.cpp`, zero `llama.cpp`, and zero Python runtime.

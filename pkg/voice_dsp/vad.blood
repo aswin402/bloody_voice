@@ -128,3 +128,167 @@ pub fn Vad.process_frame(mut v: Vad, frame: [f32]) -> VadEvent {
         .Speaking
     }
 }
+
+priv fn frame_hf_ratio(frame: [f32], rms: f32) -> f32 {
+    if frame.len() < 2u64 || rms <= 0.00001f32 {
+        return 0.0f32
+    }
+    let sum_sq = 0.0f64
+    for i in 1..frame.len() {
+        let d = (frame[i] - frame[i - 1u64]).to_f64()
+        sum_sq = sum_sq + d * d
+    }
+    let diff_rms = std.f64.sqrt(sum_sq / (frame.len() - 1u64).to_f64()).to_f32()
+    diff_rms / rms
+}
+
+priv fn soft_limit_sample(x: f32) -> f32 {
+    let ax = std.f32.abs(x)
+    if ax <= 0.85f32 {
+        return x
+    }
+    let excess = (ax - 0.85f32) / 0.15f32
+    let limited = 0.85f32 + 0.15f32 * std.f32.tanh(excess)
+    if x < 0.0f32 { -limited } else { limited }
+}
+
+/// Speech-presence gate, leading/trailing silence trimmer, and voiced-only RMS normalizer for ASR.
+/// Returns an empty `Vec` when `samples_16k` contains only silence, steady room noise, or a brief click
+/// so Moonshine/Whisper never hallucinates phantom words ("You", "Oh", "Daniel") on non-speech audio.
+pub fn condition_speech_for_asr(samples_16k: [f32], whisper_mode: bool) -> Vec<f32> {
+    let n = samples_16k.len()
+    if n < FRAME_SAMPLES_20MS {
+        return []
+    }
+
+    // 1. Only run the IIR high-pass filter when real hardware DC bias (>0.005) is present;
+    // otherwise subtract the exact DC mean so acoustic phase is preserved 100% bit-cleanly.
+    let dc = frame_dc_mean(samples_16k)
+    let hp = Vec.with_capacity<f32>(n)
+    if std.f32.abs(dc) > 0.005f32 {
+        let prev_in = 0.0f32
+        let prev_out = 0.0f32
+        let alpha = 0.992f32
+        for i in 0..n {
+            let x = samples_16k[i]
+            let y = x - prev_in + alpha * prev_out
+            prev_in = x
+            prev_out = y
+            hp.push(y)
+        }
+    } else {
+        for i in 0..n {
+            hp.push(samples_16k[i] - dc)
+        }
+    }
+
+    // 2. Measure per-20ms-frame RMS, ZCR, and high-frequency spectral slope proxy.
+    let n_frames = n / FRAME_SAMPLES_20MS
+    if n_frames == 0u64 {
+        return []
+    }
+    let f_rms = Vec.with_capacity<f32>(n_frames)
+    let f_zcr = Vec.with_capacity<f32>(n_frames)
+    let f_hf = Vec.with_capacity<f32>(n_frames)
+    let sorted_rms = Vec.with_capacity<u64>(n_frames)
+    let max_rms = 0.0f32
+
+    for f in 0..n_frames {
+        let off = f * FRAME_SAMPLES_20MS
+        let sl = hp.view_of()[off..(off + FRAME_SAMPLES_20MS)]
+        let r = frame_rms(sl)
+        let z = zero_crossing_rate(sl)
+        let hf = frame_hf_ratio(sl, r)
+        if r > max_rms {
+            max_rms = r
+        }
+        f_rms.push(r)
+        f_zcr.push(z)
+        f_hf.push(hf)
+        sorted_rms.push((r * 1000000.0f32).to_u64())
+    }
+
+    let abs_floor = if whisper_mode { 0.0045f32 } else { 0.008f32 }
+    if max_rms < abs_floor {
+        return []
+    }
+
+    sorted_rms.sort()
+    let p15_idx = (n_frames * 15u64) / 100u64
+    let p15 = sorted_rms[std.num.min(p15_idx, n_frames - 1u64)].to_f32() / 1000000.0f32
+    let dyn_mult = if whisper_mode { 2.0f32 } else { 2.4f32 }
+    let thresh = std.f32.max(abs_floor, p15 * dyn_mult)
+
+    // 3. Classify voiced speech frames and track longest speech cluster (allowing brief consonant dips).
+    let voiced_count = 0u64
+    let first_voiced = n_frames
+    let last_voiced = 0u64
+    let voiced_sq_sum = 0.0f64
+    let run_voiced = 0u64
+    let best_run = 0u64
+    let gap = 0u64
+
+    for f in 0..n_frames {
+        let r = f_rms[f]
+        let z = f_zcr[f]
+        let hf = f_hf[f]
+        let above_noise = r >= thresh && z >= 0.010f32 && z <= 0.44f32 && hf < 1.35f32
+        // Also accept tight-clipped continuous loud voiced audio with zero silent margin.
+        let loud_tonal = r >= 0.045f32 && z >= 0.012f32 && z <= 0.16f32 && hf < 0.45f32
+        if above_noise || loud_tonal {
+            voiced_count += 1u64
+            if first_voiced == n_frames {
+                first_voiced = f
+            }
+            last_voiced = f
+            let rd = r.to_f64()
+            voiced_sq_sum = voiced_sq_sum + rd * rd
+            run_voiced += 1u64
+            gap = 0u64
+            if run_voiced > best_run {
+                best_run = run_voiced
+            }
+        } else if run_voiced > 0u64 {
+            gap += 1u64
+            if gap > 2u64 {
+                run_voiced = 0u64
+                gap = 0u64
+            }
+        }
+    }
+
+    // Require >= 120ms total voiced speech and a >= 80ms contiguous speech burst (rejects clicks & hiss).
+    if voiced_count < 6u64 || best_run < 4u64 {
+        return []
+    }
+
+    // 4. Trim leading & trailing silence while preserving 160ms lead + 280ms trail
+    // so quiet final English stop consonants (t, k, p, f) are never clipped.
+    let pad_lead = 8u64
+    let pad_trail = 14u64
+    let start_f = if first_voiced > pad_lead { first_voiced - pad_lead } else { 0u64 }
+    let end_f = std.num.min(n_frames, last_voiced + 1u64 + pad_trail)
+    let start_s = start_f * FRAME_SAMPLES_20MS
+    let end_s = if end_f >= n_frames { n } else { end_f * FRAME_SAMPLES_20MS }
+
+    // 5. Normalize gain ONLY when audio is quiet (< 0.06 RMS) or too hot (> 0.25 RMS);
+    // keep well-leveled speech untouched at unity gain for maximum ASR acoustic fidelity.
+    let voiced_rms = std.f64.sqrt(voiced_sq_sum / voiced_count.to_f64()).to_f32()
+    let target_rms = if whisper_mode { 0.14f32 } else { 0.12f32 }
+    let max_gain = if whisper_mode { 14.0f32 } else { 6.0f32 }
+    let gain = if whisper_mode && voiced_rms > 0.001f32 && voiced_rms < 0.11f32 {
+        std.f32.clamp(target_rms / voiced_rms, 1.0f32, max_gain)
+    } else if voiced_rms > 0.001f32 && voiced_rms < 0.06f32 {
+        std.f32.clamp(target_rms / voiced_rms, 1.0f32, max_gain)
+    } else if voiced_rms > 0.25f32 {
+        std.f32.clamp(0.18f32 / voiced_rms, 0.5f32, 1.0f32)
+    } else {
+        1.0f32
+    }
+
+    let out = Vec.with_capacity<f32>(end_s - start_s)
+    for i in start_s..end_s {
+        out.push(soft_limit_sample(hp[i] * gain))
+    }
+    out
+}

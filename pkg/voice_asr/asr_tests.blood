@@ -226,3 +226,10 @@ test "pure-blood local slm (GQA + RMSNorm + SwiGLU + KV cache) loads safetensors
         assert text1 == text2
     }
 }
+
+test "detect_ngram_loop catches 2..8 token hallucination cycles" {
+    assert detect_ngram_loop([10u32, 20u32, 30u32, 40u32]) == 0u64
+    assert detect_ngram_loop([5u32, 10u32, 20u32, 10u32, 20u32, 10u32, 20u32]) == 2u64
+    assert detect_ngram_loop([1u32, 2u32, 3u32, 4u32, 2u32, 3u32, 4u32, 2u32, 3u32, 4u32]) == 3u64
+    assert detect_ngram_loop([1u32, 2u32, 3u32, 1u32, 2u32, 4u32, 1u32, 2u32, 3u32]) == 0u64
+}

@@ -168,7 +168,7 @@ static GVariant *build_ibus_component_variant(void) {
         &comp_props,
         IBUS_COMP_NAME,
         "Bloody Voice",
-        "0.0.1",
+        "0.0.2",
         "MIT",
         "Bloody Voice",
         "",

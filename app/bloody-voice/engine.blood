@@ -7,6 +7,7 @@ pub struct DictateOptions {
     pub asr_override: str = ""
     pub model_override: str = ""
     pub cleaner_override: str = ""
+    pub app_override: str = ""
     pub whisper_mode: bool = false
     pub think_mode: bool = false
     pub max_duration_ms: u64 = 30000u64
@@ -241,6 +242,7 @@ pub fn execute_dictation_with_model(
     std.tasks.Tasks,
     voice_net.HttpTransport,
 } fails { voice_core.VoiceError } {
+    let use_whisper = opts.whisper_mode || cfg.whisper_mode
     let samples = if !opts.wav_file.is_empty() {
         let bytes = std.sys.Fs.read(opts.wav_file) catch {
             e => fail .AudioCaptureFailed { detail: "cannot read wav '${opts.wav_file}': $e" }
@@ -248,10 +250,24 @@ pub fn execute_dictation_with_model(
         let wav = voice_dsp.decode_wav(bytes) catch {
             e => fail .AudioCaptureFailed { detail: "invalid wav '${opts.wav_file}': $e" }
         }
-        wav.into_16k_mono()
+        let raw_16k = wav.into_16k_mono()
+        let conditioned = voice_dsp.condition_speech_for_asr(raw_16k, use_whisper)
+        if conditioned.len() == 0u64 {
+            let empty_tr = voice_core.Transcript {
+                raw: ""
+                cleaned: ""
+                language: cfg.language.clone()
+                audio_ms: (raw_16k.len() * 1000u64) / voice_dsp.TARGET_SAMPLE_RATE.to_u64()
+                wpm: 0u64
+                asr_provider: if opts.asr_override.is_empty() { cfg.asr_provider.clone() } else { opts.asr_override.clone() }
+                cleaner_provider: if opts.cleaner_override.is_empty() { cfg.cleaner_provider.clone() } else { opts.cleaner_override.clone() }
+            }
+            return (empty_tr, [])
+        }
+        conditioned
     } else {
         let rec_opts = voice_os.RecordOptions {
-            whisper_mode: opts.whisper_mode || cfg.whisper_mode
+            whisper_mode: use_whisper
             think_mode: opts.think_mode || cfg.think_mode
             max_duration_ms: opts.max_duration_ms
             stop_on_silence: true
@@ -275,6 +291,9 @@ pub fn execute_dictation_with_model(
     }
 
     let ctx = voice_os.probe_context(info, opts.workspace_root, prelim_mode == .Command)
+    if !opts.app_override.trim().is_empty() {
+        ctx.app_name = opts.app_override.trim()
+    }
     let resolved_mode = if !opts.mode_override.is_empty() {
         prelim_mode
     } else {
@@ -391,7 +410,7 @@ pub fn execute_dictation(
     execute_dictation_with_model(cfg, info, opts, .None)?
 }
 
-priv fn try_preload_moonshine(cfg: voice_config.Config) -> Option<voice_asr.MoonshineModel> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+priv fn try_preload_moonshine(cfg: voice_config.Config) -> Option<voice_asr.MoonshineModel> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     let p = voice_core.ascii_lower(cfg.asr_provider.trim())
     if p != "moonshine" && p != "local" && p != "auto" {
         return .None
@@ -412,7 +431,7 @@ priv fn try_preload_moonshine(cfg: voice_config.Config) -> Option<voice_asr.Moon
     .Some(move loaded)
 }
 
-priv fn try_preload_slm(cfg: voice_config.Config) -> Option<voice_asr.SlmModel> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+priv fn try_preload_slm(cfg: voice_config.Config) -> Option<voice_asr.SlmModel> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     let p = voice_core.ascii_lower(cfg.cleaner_provider.trim())
     if p != "slm" {
         return .None
@@ -475,7 +494,10 @@ priv fn transcribe_clean_chunk(
     if samples_raw.len() == 0u64 {
         fail .EmptyAudio
     }
-    let samples = voice_dsp.normalize_utterance(samples_raw)
+    let samples = voice_dsp.condition_speech_for_asr(samples_raw, cfg.whisper_mode)
+    if samples.len() == 0u64 {
+        return ("", "", voice_core.DictationMode.from_str(cfg.default_mode) ?? .Dictate, "", 0u64)
+    }
     let asr_name = cfg.asr_provider.clone()
     let cleaner_name = cfg.cleaner_provider.clone()
     let default_mode = voice_core.DictationMode.from_str(cfg.default_mode) ?? .Dictate
@@ -541,12 +563,37 @@ priv fn should_capitalize_next(existing: str) -> bool {
     t.is_empty() || t.ends_with(".") || t.ends_with("!") || t.ends_with("?")
 }
 
-priv fn is_short_noise_artifact(cleaned: str, audio_samples: u64) -> bool {
+priv fn is_common_phantom_hallucination(lower: str) -> bool {
+    lower == "you" || lower == "oh" || lower == "hmm" || lower == "uh" || lower == "um" || lower == "thank you" || lower == "thanks" || lower == "bye"
+}
+
+/// Guard realtime streaming against trailing-breath / low-SNR single-word phantom hallucinations
+/// and repeated ghost chunks (e.g. "+ Daniel", "+ Daniel" on quiet room audio).
+pub fn should_drop_realtime_chunk(
+    cleaned: str,
+    prev_chunk: str,
+    audio_samples: u64,
+    voiced_frames: u32,
+    peak_rms: f32,
+    noise_floor: f32,
+) -> bool {
     let stripped = voice_core.strip_outer_punct(cleaned.trim())
     if stripped.is_empty() {
         return true
     }
     if audio_samples < 11200u64 && stripped.len() <= 1u64 {
+        return true
+    }
+    let low = voice_core.ascii_lower(stripped)
+    let words = voice_core.count_words(low)
+    let snr = peak_rms / std.f32.max(0.002f32, noise_floor)
+    // Reject classic silence/breath hallucination phrases when SNR or voiced duration is weak.
+    if words <= 2u64 && is_common_phantom_hallucination(low) && (snr < 3.8f32 || voiced_frames < 18u32) {
+        return true
+    }
+    // Suppress consecutive identical short ghost repeats on brief/low-SNR tails ("+ Daniel", "+ Daniel").
+    let prev_low = voice_core.ascii_lower(voice_core.strip_outer_punct(prev_chunk.trim()))
+    if !prev_low.is_empty() && low == prev_low && words <= 2u64 && (voiced_frames < 26u32 || snr < 4.5f32) {
         return true
     }
     false
@@ -733,12 +780,14 @@ pub fn run_ipc_daemon(
     let chunk_peak_rms = 0.0f32
     let rt_silence_frames = 0u32
     let rt_full_text = ""
+    let rt_prev_chunk = ""
     let rt_total_ms = 0u64
     let active_mode_override = ""
     let captured: Vec<f32> = []
     let rec_timer = std.time.Timer.start()
     let preedit_timer = std.time.Timer.start()
     let bars = Vec.filled<u8>(7u64, 0u8)
+    let spectrum = voice_dsp.SpectrumAnalyzer.new_512()
     let live_rms_level = 0u8
     let last_text = ""
     let last_wpm = 0u64
@@ -755,9 +804,9 @@ pub fn run_ipc_daemon(
             let nf = vad.noise_floor()
             live_rms_level = voice_dsp.voice_level_0_100(warm_mic.last_rms, nf)
             if recording {
-                bars = voice_dsp.voice_spectrum_7(frame, nf)
+                spectrum.analyze_7_into(frame, nf, mut bars.view_of_mut())
             } else {
-                bars = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+                for bi in 0..7u64 { bars[bi] = 0u8 }
             }
 
             if recording {
@@ -792,25 +841,28 @@ pub fn run_ipc_daemon(
                     }
 
                     // Live underlined pre-edit right inside the cursor while speaking (when Native IBus is active!).
-                    if cursor.supports_preedit() && voiced_frames >= 18u32 && chunk_peak_rms >= 0.015f32 && rt_silence_frames < 12u32 && captured.len() >= 9600u64 && captured.len() <= 48000u64 && preedit_timer.elapsed_ms() >= 650u64 {
+                    // Refreshes every 320ms using conditioned speech gating + fast Moonshine inference.
+                    if cursor.supports_preedit() && voiced_frames >= 16u32 && chunk_peak_rms >= 0.015f32 && rt_silence_frames < 10u32 && captured.len() >= 8000u64 && captured.len() <= 48000u64 && preedit_timer.elapsed_ms() >= 320u64 {
                         preedit_timer = std.time.Timer.start()
                         if warm_model is .Some(model) {
-                            let norm_draft = voice_dsp.normalize_utterance(captured)
-                            if (try model.transcribe(norm_draft)).ok() is .Some(raw_draft) {
-                                let clean_draft = voice_core.tier0_clean_stream_chunk(raw_draft, should_capitalize_next(rt_full_text))
-                                if !is_short_noise_artifact(clean_draft, captured.len()) {
-                                    let delta_draft = join_realtime_delta(rt_full_text, clean_draft)
-                                    if !delta_draft.is_empty() {
-                                        cursor.set_preedit(delta_draft)
+                            let cond_draft = voice_dsp.condition_speech_for_asr(captured, cfg.whisper_mode)
+                            if cond_draft.len() >= 3200u64 {
+                                if (try model.transcribe(cond_draft)).ok() is .Some(raw_draft) {
+                                    let clean_draft = voice_core.tier0_clean_stream_chunk(raw_draft, should_capitalize_next(rt_full_text))
+                                    if !should_drop_realtime_chunk(clean_draft, rt_prev_chunk, captured.len(), voiced_frames, chunk_peak_rms, nf) {
+                                        let delta_draft = join_realtime_delta(rt_full_text, clean_draft)
+                                        if !delta_draft.is_empty() {
+                                            cursor.set_preedit(delta_draft)
+                                        }
                                     }
                                 }
                             }
                         }
                     }
 
-                    // Commit natural phrases live (~480ms pause, or brief inter-word dip after 2.6s, or 4.5s cap).
-                    let ready_pause = rt_silence_frames >= 24u32
-                    let ready_valley = captured.len() >= 41600u64 && rt_silence_frames >= 3u32
+                    // Commit natural phrases live (~400ms pause, or brief inter-word dip after 2.4s, or 4.5s cap).
+                    let ready_pause = rt_silence_frames >= 20u32
+                    let ready_valley = captured.len() >= 38400u64 && rt_silence_frames >= 3u32
                     let ready_cap = captured.len() >= 72000u64
                     if voiced_frames >= 12u32 && chunk_peak_rms >= 0.014f32 && (ready_pause || ready_valley || ready_cap) {
                         let t0 = std.perf.now_ns()
@@ -826,10 +878,11 @@ pub fn run_ipc_daemon(
                                 true,
                                 cap_start,
                             )?
-                            if !is_short_noise_artifact(cleaned, captured.len()) {
+                            if !should_drop_realtime_chunk(cleaned, rt_prev_chunk, captured.len(), voiced_frames, chunk_peak_rms, nf) {
                                 let delta = join_realtime_delta(rt_full_text, cleaned)
                                 if !delta.is_empty() {
                                     rt_full_text.push(delta)
+                                    rt_prev_chunk = cleaned.clone()
                                     rt_total_ms += chunk_ms
                                     last_text = rt_full_text.clone()
                                     if cfg.auto_inject {
@@ -859,7 +912,7 @@ pub fn run_ipc_daemon(
                         rt_silence_frames = 0u32
                         rec_timer = std.time.Timer.start()
                         preedit_timer = std.time.Timer.start()
-                    } else if voiced_frames > 0u32 && voiced_frames < 12u32 && rt_silence_frames >= 24u32 {
+                    } else if voiced_frames > 0u32 && voiced_frames < 12u32 && rt_silence_frames >= 20u32 {
                         cursor.set_preedit("")
                         captured.clear()
                         voiced_frames = 0u32
@@ -886,6 +939,7 @@ pub fn run_ipc_daemon(
                         }
                         captured.clear()
                         rt_full_text = ""
+                        rt_prev_chunk = ""
                         rt_total_ms = 0u64
                         speech_seen = false
                         voiced_frames = 0u32
@@ -1042,6 +1096,7 @@ pub fn run_ipc_daemon(
                     chunk_peak_rms = 0.0f32
                     rt_silence_frames = 0u32
                     rt_full_text = ""
+                    rt_prev_chunk = ""
                     rt_total_ms = 0u64
                     captured.clear()
                     vad.reset()
@@ -1111,10 +1166,11 @@ pub fn run_ipc_daemon(
                                         true,
                                         cap_start,
                                     )?
-                                    if !is_short_noise_artifact(cleaned, captured.len()) {
+                                    if !should_drop_realtime_chunk(cleaned, rt_prev_chunk, captured.len(), voiced_frames, chunk_peak_rms, vad.noise_floor()) {
                                         let delta = join_realtime_delta(rt_full_text, cleaned)
                                         if !delta.is_empty() {
                                             rt_full_text.push(delta)
+                                            rt_prev_chunk = cleaned.clone()
                                             rt_total_ms += chunk_ms
                                             if cfg.auto_inject {
                                                 let _ = cursor.commit_text(info, app_name, delta, rt_full_text)?
@@ -1171,6 +1227,7 @@ pub fn run_ipc_daemon(
                         }
                         captured.clear()
                         rt_full_text = ""
+                        rt_prev_chunk = ""
                         rt_total_ms = 0u64
                         speech_seen = false
                         voiced_frames = 0u32
@@ -1188,6 +1245,7 @@ pub fn run_ipc_daemon(
                         chunk_peak_rms = 0.0f32
                         rt_silence_frames = 0u32
                         rt_full_text = ""
+                        rt_prev_chunk = ""
                         rt_total_ms = 0u64
                         active_mode_override = if cmd_opt == .Some(.Command) { "command" } else { "" }
                         captured.clear()

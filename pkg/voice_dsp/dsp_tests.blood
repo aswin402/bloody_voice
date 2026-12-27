@@ -149,4 +149,37 @@ test "voice_spectrum_7 stays silent on room noise and tracks live speech frequen
     assert live_bars[3] >= 60u8
     assert live_bars[0] == live_bars[6]
     assert live_bars[2] == live_bars[4]
+
+    // Reusable SpectrumAnalyzer must match voice_spectrum_7 exactly with zero per-frame trig calls.
+    let sa = SpectrumAnalyzer.new_512()
+    let sa_bars = Vec.filled<u8>(7u64, 0u8)
+    sa.analyze_7_into(vocal, 0.005f32, mut sa_bars.view_of_mut())
+    for bi in 0..7u64 {
+        let diff = if sa_bars[bi] >= live_bars[bi] { sa_bars[bi] - live_bars[bi] } else { live_bars[bi] - sa_bars[bi] }
+        assert diff <= 1u8
+    }
+}
+
+test "condition_speech_for_asr rejects silence and clicks while trimming padded speech" {
+    // 1. Pure silence -> empty
+    let silent = Vec.filled<f32>(16000u64, 0.0f32)
+    assert condition_speech_for_asr(silent, false).len() == 0u64
+
+    // 2. Single 40ms transient click inside 1s silence -> empty
+    let click = Vec.filled<f32>(16000u64, 0.0f32)
+    let burst = make_sine(900.0f32, TARGET_SAMPLE_RATE, 400u64, 0.3f32)
+    for i in 0..400u64 {
+        click[6000u64 + i] = burst[i]
+    }
+    assert condition_speech_for_asr(click, false).len() == 0u64
+
+    // 3. Real speech padded with 1s leading + 1s trailing silence -> trimmed tightly!
+    let padded = Vec.filled<f32>(48000u64, 0.0f32)
+    let speech = make_sine(280.0f32, TARGET_SAMPLE_RATE, 12800u64, 0.05f32)
+    for i in 0..12800u64 {
+        padded[16000u64 + i] = speech[i]
+    }
+    let cond = condition_speech_for_asr(padded, false)
+    assert cond.len() > 12000u64 && cond.len() < 22000u64
+    assert frame_rms(cond) > 0.06f32
 }

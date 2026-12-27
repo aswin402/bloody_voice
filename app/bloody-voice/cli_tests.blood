@@ -152,3 +152,14 @@ test "local model auto-detection and switcher keep moonshine and switch asr/slm 
         assert menu.contains("*tier0")
     }
 }
+
+test "realtime hallucination filter suppresses low-snr phantoms and duplicate ghost tails" {
+    // Classic Moonshine low-SNR phantom "You" is dropped
+    assert should_drop_realtime_chunk("You", "", 16000u64, 14u32, 0.015f32, 0.006f32)
+    // Repeated short ghost tail ("Daniel" -> "Daniel") is dropped
+    assert should_drop_realtime_chunk("Daniel", "Daniel", 18000u64, 16u32, 0.022f32, 0.006f32)
+    // Clear, loud real speech ("Hello world") is preserved
+    assert !should_drop_realtime_chunk("Hello world", "Previous sentence.", 24000u64, 30u32, 0.12f32, 0.005f32)
+    // Loud intentional "Thank you." with strong SNR and duration is preserved
+    assert !should_drop_realtime_chunk("Thank you.", "", 24000u64, 24u32, 0.10f32, 0.005f32)
+}

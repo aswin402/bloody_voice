@@ -46,17 +46,26 @@ pub fn f32_to_bf16_bits(x: f32) -> u16 {
 }
 
 /// Decode little-endian F32 / F16 / BF16 raw bytes into a dense `Vec<f32>`.
+@overflow(wrap)
 pub fn decode_bytes_to_f32(raw: [u8], dtype: DType, elem_count: u64) -> Vec<f32> fails { TensorError } {
     match dtype {
         .F32 => {
             if raw.len() < elem_count * 4u64 {
                 fail .MalformedFormat { detail: "truncated F32 tensor buffer" }
             }
-            let out = Vec.with_capacity<f32>(elem_count)
-            let r = std.bytes.Reader.new(raw)
-            for _ in 0..elem_count {
-                let .Some(bits) = r.u32_le() else { fail .MalformedFormat { detail: "unexpected EOF in F32" } }
-                out.push(std.f32.from_bits(bits))
+            let out = Vec.filled<f32>(elem_count, 0.0f32)
+            let out_m = out.view_of_mut()
+            let i = 0u64
+            while i + 8u64 <= elem_count {
+                let v = std.simd.f32x8.load(raw, i * 4u64)
+                std.simd.f32x8.store_slice(v, mut out_m, i)
+                i = i + 8u64
+            }
+            while i < elem_count {
+                let bo = i * 4u64
+                let bits = raw[bo].to_u32() | (raw[bo + 1u64].to_u32() << 8u32) | (raw[bo + 2u64].to_u32() << 16u32) | (raw[bo + 3u64].to_u32() << 24u32)
+                out_m[i] = std.f32.from_bits(bits)
+                i = i + 1u64
             }
             out
         }
@@ -64,11 +73,19 @@ pub fn decode_bytes_to_f32(raw: [u8], dtype: DType, elem_count: u64) -> Vec<f32>
             if raw.len() < elem_count * 2u64 {
                 fail .MalformedFormat { detail: "truncated F16 tensor buffer" }
             }
-            let out = Vec.with_capacity<f32>(elem_count)
-            let r = std.bytes.Reader.new(raw)
-            for _ in 0..elem_count {
-                let .Some(bits) = r.u16_le() else { fail .MalformedFormat { detail: "unexpected EOF in F16" } }
-                out.push(f16_bits_to_f32(bits))
+            let out = Vec.filled<f32>(elem_count, 0.0f32)
+            let out_m = out.view_of_mut()
+            let i = 0u64
+            while i + 8u64 <= elem_count {
+                let vf = std.simd.f16x8.to_f32(std.simd.f16x8.load(raw, i * 2u64))
+                std.simd.f32x8.store_slice(vf, mut out_m, i)
+                i = i + 8u64
+            }
+            while i < elem_count {
+                let bo = i * 2u64
+                let bits = raw[bo].to_u16() | (raw[bo + 1u64].to_u16() << 8u16)
+                out_m[i] = f16_bits_to_f32(bits)
+                i = i + 1u64
             }
             out
         }
@@ -137,11 +154,12 @@ pub fn shape_numel(shape: [u64]) -> u64 {
 /// Backing numeric representation for a 2D linear projection weight `[rows, cols]`.
 pub enum WeightStorage {
     F32 { data: Vec<f32> }
+    F16 { data: Vec<u8> }
     Q8_0 { blocks: Vec<u8>, blocks_per_row: u64 }
     Q4_0 { blocks: Vec<u8>, blocks_per_row: u64 }
 }
 
-/// Quantization-agnostic 2D weight matrix `[rows, cols]` supporting FP32 SIMD, Q8_0 SIMD (`sdot`), and Q4_0.
+/// Quantization-agnostic 2D weight matrix `[rows, cols]` supporting FP32 SIMD, F16C SIMD, Q8_0 SIMD, and Q4_0 SIMD.
 pub struct WeightMatrix {
     pub rows: u64
     pub cols: u64
@@ -159,13 +177,36 @@ pub fn WeightMatrix.from_f32(rows: u64, cols: u64, move data: Vec<f32>) -> Weigh
     }
 }
 
-/// Quantize a row-major `[rows, cols]` FP32 matrix into Q8_0 blocks (34 bytes per 32 weights) for `i8x32.sdot`.
+/// Store a row-major `[rows, cols]` matrix as packed IEEE-754 `F16` bytes (`2B/weight`, hardware `f16x8` SIMD).
+pub fn WeightMatrix.from_f32_f16(rows: u64, cols: u64, data: [f32]) -> WeightMatrix fails { TensorError } {
+    if data.len() != rows * cols {
+        fail .ShapeMismatch { detail: "WeightMatrix F16 expected ${rows * cols} elements, got ${data.len()}" }
+    }
+    WeightMatrix {
+        rows
+        cols
+        storage: .F16 { data: pack_f32_to_f16_bytes(data) }
+    }
+}
+
+pub fn WeightMatrix.from_f16_bytes(rows: u64, cols: u64, move data: Vec<u8>) -> WeightMatrix fails { TensorError } {
+    let need = rows * cols * 2u64
+    if data.len() < need {
+        fail .ShapeMismatch { detail: "WeightMatrix F16 buffer too small: need $need, got ${data.len()}" }
+    }
+    WeightMatrix {
+        rows
+        cols
+        storage: .F16 { data }
+    }
+}
+
+/// Quantize a row-major `[rows, cols]` FP32 matrix into Q8_0 blocks (34 bytes per 32 weights).
 pub fn WeightMatrix.from_f32_quantized_q8_0(rows: u64, cols: u64, data: [f32]) -> WeightMatrix fails { TensorError } {
     if data.len() != rows * cols {
         fail .ShapeMismatch { detail: "WeightMatrix Q8_0 expected ${rows * cols} elements, got ${data.len()}" }
     }
     if (cols % QK8_0) != 0u64 {
-        // Fall back to FP32 if column count is not a multiple of 32.
         let copy = Vec.with_capacity<f32>(data.len())
         for i in 0..data.len() {
             copy.push(data[i])
@@ -234,36 +275,126 @@ pub fn WeightMatrix.from_q4_0_blocks(rows: u64, cols: u64, move blocks: Vec<u8>)
     WeightMatrix { rows, cols, storage: .Q4_0 { blocks, blocks_per_row: bpr } }
 }
 
-/// Matrix-vector product `out[r] = dot(W[r, :], x) + bias[r]` using hardware SIMD kernels.
+@overflow(wrap)
+priv fn matvec_f32_rows(w: [f32], cols: u64, r_start: u64, x: [f32], bias: Option<[f32]>, mut dst: [f32]) {
+    let n_rows = dst.len()
+    let lr = 0u64
+    while lr + 4u64 <= n_rows {
+        let r = r_start + lr
+        let (s0, s1, s2, s3) = dot_f32_4rows_simd(w, r * cols, cols, x)
+        if bias is .Some(b) {
+            dst[lr] = s0 + b[r]
+            dst[lr + 1u64] = s1 + b[r + 1u64]
+            dst[lr + 2u64] = s2 + b[r + 2u64]
+            dst[lr + 3u64] = s3 + b[r + 3u64]
+        } else {
+            dst[lr] = s0
+            dst[lr + 1u64] = s1
+            dst[lr + 2u64] = s2
+            dst[lr + 3u64] = s3
+        }
+        lr = lr + 4u64
+    }
+    while lr < n_rows {
+        let r = r_start + lr
+        let start = r * cols
+        let acc = dot_f32_simd(w[start..(start + cols)], x)
+        dst[lr] = if bias is .Some(b) { acc + b[r] } else { acc }
+        lr = lr + 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn matvec_f16_rows(w_bytes: [u8], cols: u64, r_start: u64, x: [f32], bias: Option<[f32]>, mut dst: [f32]) {
+    let n_rows = dst.len()
+    let row_b = cols * 2u64
+    let lr = 0u64
+    while lr + 4u64 <= n_rows {
+        let r = r_start + lr
+        let (s0, s1, s2, s3) = dot_f16_f32_4rows_simd(w_bytes, r * row_b, cols, x)
+        if bias is .Some(b) {
+            dst[lr] = s0 + b[r]
+            dst[lr + 1u64] = s1 + b[r + 1u64]
+            dst[lr + 2u64] = s2 + b[r + 2u64]
+            dst[lr + 3u64] = s3 + b[r + 3u64]
+        } else {
+            dst[lr] = s0
+            dst[lr + 1u64] = s1
+            dst[lr + 2u64] = s2
+            dst[lr + 3u64] = s3
+        }
+        lr = lr + 4u64
+    }
+    while lr < n_rows {
+        let r = r_start + lr
+        let acc = dot_f16_f32_simd(w_bytes, r * row_b, x, cols)
+        dst[lr] = if bias is .Some(b) { acc + b[r] } else { acc }
+        lr = lr + 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn matvec_q8_rows(
+    w_blocks: [u8],
+    blocks_per_row: u64,
+    r_start: u64,
+    x_q: [u8],
+    x_s: [f32],
+    bias: Option<[f32]>,
+    mut dst: [f32],
+) {
+    let n_rows = dst.len()
+    let row_bytes = blocks_per_row * Q8_0_BLOCK_BYTES
+    let lr = 0u64
+    while lr + 4u64 <= n_rows {
+        let r = r_start + lr
+        let (s0, s1, s2, s3) = dot_q8_0_prequant_4rows_simd(w_blocks, r * row_bytes, row_bytes, x_q, x_s, blocks_per_row)
+        if bias is .Some(b) {
+            dst[lr] = s0 + b[r]
+            dst[lr + 1u64] = s1 + b[r + 1u64]
+            dst[lr + 2u64] = s2 + b[r + 2u64]
+            dst[lr + 3u64] = s3 + b[r + 3u64]
+        } else {
+            dst[lr] = s0
+            dst[lr + 1u64] = s1
+            dst[lr + 2u64] = s2
+            dst[lr + 3u64] = s3
+        }
+        lr = lr + 4u64
+    }
+    while lr < n_rows {
+        let r = r_start + lr
+        let acc = dot_q8_0_prequant_simd(w_blocks, r * row_bytes, x_q, x_s, blocks_per_row)
+        dst[lr] = if bias is .Some(b) { acc + b[r] } else { acc }
+        lr = lr + 1u64
+    }
+}
+
+/// Matrix-vector product `out[r] = dot(W[r, :], x) + bias[r]` using 4-row-tiled hardware SIMD kernels.
 pub fn WeightMatrix.matvec(w: WeightMatrix, x: [f32], bias: Option<[f32]>, mut out: [f32]) fails { TensorError } {
     if x.len() != w.cols || out.len() != w.rows {
         fail .ShapeMismatch { detail: "matvec mismatch: W=[${w.rows},${w.cols}], x=${x.len()}, out=${out.len()}" }
     }
     match w.storage {
         .F32 { data } => {
-            for r in 0..w.rows {
-                let start = r * w.cols
-                let acc = dot_f32_simd(data[start..(start + w.cols)], x)
-                out[r] = if bias is .Some(b) { acc + b[r] } else { acc }
-            }
+            matvec_f32_rows(data.view_of(), w.cols, 0u64, x, bias, mut out)
+        }
+        .F16 { data } => {
+            matvec_f16_rows(data.view_of(), w.cols, 0u64, x, bias, mut out)
         }
         .Q8_0 { blocks, blocks_per_row } => {
-            // Dynamically quantize activation vector `x` to Q8_0 once, then run `i8x32.sdot` per row.
-            let qx = std.bytes.Bytes.with_capacity(blocks_per_row * Q8_0_BLOCK_BYTES)
-            quantize_row_q8_0_into(x, mut qx)
-            let qx_v = qx.view_of()
-            let row_bytes = blocks_per_row * Q8_0_BLOCK_BYTES
-            for r in 0..w.rows {
-                let off = r * row_bytes
-                let acc = dot_q8_0_q8_0_simd(blocks[off..(off + row_bytes)], qx_v, blocks_per_row)
-                out[r] = if bias is .Some(b) { acc + b[r] } else { acc }
-            }
+            let x_q = Vec.filled<u8>(w.cols, 0u8)
+            let x_s = Vec.filled<f32>(blocks_per_row, 0.0f32)
+            quantize_activation_q8_split(x, mut x_q.view_of_mut(), mut x_s.view_of_mut())
+            matvec_q8_rows(blocks, blocks_per_row, 0u64, x_q, x_s, bias, mut out)
         }
         .Q4_0 { blocks, blocks_per_row } => {
+            let x_q = Vec.filled<u8>(w.cols, 0u8)
+            let x_s = Vec.filled<f32>(blocks_per_row, 0.0f32)
+            quantize_activation_q8_split(x, mut x_q.view_of_mut(), mut x_s.view_of_mut())
             let row_bytes = blocks_per_row * Q4_0_BLOCK_BYTES
             for r in 0..w.rows {
-                let off = r * row_bytes
-                let acc = dot_q4_0_f32(blocks[off..(off + row_bytes)], x, blocks_per_row)
+                let acc = dot_q4_0_prequant_simd(blocks, r * row_bytes, x_q, x_s, blocks_per_row)
                 out[r] = if bias is .Some(b) { acc + b[r] } else { acc }
             }
         }
@@ -271,14 +402,88 @@ pub fn WeightMatrix.matvec(w: WeightMatrix, x: [f32], bias: Option<[f32]>, mut o
 }
 
 /// Batched sequence projection `out[t, :] = W @ x[t, :] + bias` for `[seq_len, cols] -> [seq_len, rows]`.
+@overflow(wrap)
 pub fn WeightMatrix.matmul_seq(w: WeightMatrix, x: [f32], seq_len: u64, bias: Option<[f32]>, mut out: [f32]) fails { TensorError } {
     if x.len() != seq_len * w.cols || out.len() != seq_len * w.rows {
         fail .ShapeMismatch { detail: "matmul_seq mismatch: seq=$seq_len W=[${w.rows},${w.cols}]" }
     }
-    for t in 0..seq_len {
-        let x_off = t * w.cols
-        let o_off = t * w.rows
-        w.matvec(x[x_off..(x_off + w.cols)], bias, mut out[o_off..(o_off + w.rows)])?
+    let rows = w.rows
+    let cols = w.cols
+    match w.storage {
+        .F32 { data } => {
+            let w_sl = data.view_of()
+            let t = 0u64
+            while t + 4u64 <= seq_len {
+                let x0 = t * cols
+                let o0 = t * rows
+                let o1 = o0 + rows
+                let o2 = o1 + rows
+                let o3 = o2 + rows
+                for r in 0..rows {
+                    let (s0, s1, s2, s3) = dot_f32_4tokens_simd(w_sl, r * cols, x, x0, cols)
+                    if bias is .Some(b) {
+                        let bv = b[r]
+                        out[o0 + r] = s0 + bv
+                        out[o1 + r] = s1 + bv
+                        out[o2 + r] = s2 + bv
+                        out[o3 + r] = s3 + bv
+                    } else {
+                        out[o0 + r] = s0
+                        out[o1 + r] = s1
+                        out[o2 + r] = s2
+                        out[o3 + r] = s3
+                    }
+                }
+                t = t + 4u64
+            }
+            while t < seq_len {
+                let x_off = t * cols
+                let o_off = t * rows
+                matvec_f32_rows(w_sl, cols, 0u64, x[x_off..(x_off + cols)], bias, mut out[o_off..(o_off + rows)])
+                t = t + 1u64
+            }
+        }
+        .F16 { data } => {
+            let w_b = data.view_of()
+            let row_b = cols * 2u64
+            let t = 0u64
+            while t + 4u64 <= seq_len {
+                let x0 = t * cols
+                let o0 = t * rows
+                let o1 = o0 + rows
+                let o2 = o1 + rows
+                let o3 = o2 + rows
+                for r in 0..rows {
+                    let (s0, s1, s2, s3) = dot_f16_f32_4tokens_simd(w_b, r * row_b, x, x0, cols)
+                    if bias is .Some(b) {
+                        let bv = b[r]
+                        out[o0 + r] = s0 + bv
+                        out[o1 + r] = s1 + bv
+                        out[o2 + r] = s2 + bv
+                        out[o3 + r] = s3 + bv
+                    } else {
+                        out[o0 + r] = s0
+                        out[o1 + r] = s1
+                        out[o2 + r] = s2
+                        out[o3 + r] = s3
+                    }
+                }
+                t = t + 4u64
+            }
+            while t < seq_len {
+                let x_off = t * cols
+                let o_off = t * rows
+                matvec_f16_rows(w_b, cols, 0u64, x[x_off..(x_off + cols)], bias, mut out[o_off..(o_off + rows)])
+                t = t + 1u64
+            }
+        }
+        _ => {
+            for t in 0..seq_len {
+                let x_off = t * cols
+                let o_off = t * rows
+                w.matvec(x[x_off..(x_off + cols)], bias, mut out[o_off..(o_off + rows)])?
+            }
+        }
     }
 }
 
@@ -292,47 +497,46 @@ pub fn WeightMatrix.matvec_par(w: WeightMatrix, x: [f32], bias: Option<[f32]>, m
         w.matvec(x, bias, mut out)?
         return
     }
-    let chunk_rows = std.num.max(16u64, (w.rows + width * 2u64 - 1u64) / (width * 2u64))
+    let chunk_rows = std.num.max(32u64, (w.rows + width * 2u64 - 1u64) / (width * 2u64))
     let cols = w.cols
 
     match w.storage {
         .F32 { data } => {
             let w_slice = data.view_of()
             std.tasks.par_for_chunks_mut(mut out, chunk_rows, { chunk_idx, mut dst =>
-                let r_start = chunk_idx * chunk_rows
-                for local_r in 0..dst.len() {
-                    let r = r_start + local_r
-                    let start = r * cols
-                    let acc = dot_f32_simd(w_slice[start..(start + cols)], x)
-                    dst[local_r] = if bias is .Some(b) { acc + b[r] } else { acc }
-                }
+                matvec_f32_rows(w_slice, cols, chunk_idx * chunk_rows, x, bias, mut dst)
+            })
+        }
+        .F16 { data } => {
+            let w_bytes = data.view_of()
+            std.tasks.par_for_chunks_mut(mut out, chunk_rows, { chunk_idx, mut dst =>
+                matvec_f16_rows(w_bytes, cols, chunk_idx * chunk_rows, x, bias, mut dst)
             })
         }
         .Q8_0 { blocks, blocks_per_row } => {
-            let qx = std.bytes.Bytes.with_capacity(blocks_per_row * Q8_0_BLOCK_BYTES)
-            quantize_row_q8_0_into(x, mut qx)
-            let qx_v = qx.view_of()
+            let x_q = Vec.filled<u8>(cols, 0u8)
+            let x_s = Vec.filled<f32>(blocks_per_row, 0.0f32)
+            quantize_activation_q8_split(x, mut x_q.view_of_mut(), mut x_s.view_of_mut())
+            let x_qv = x_q.view_of()
+            let x_sv = x_s.view_of()
             let w_blocks = blocks.view_of()
-            let row_bytes = blocks_per_row * Q8_0_BLOCK_BYTES
             std.tasks.par_for_chunks_mut(mut out, chunk_rows, { chunk_idx, mut dst =>
-                let r_start = chunk_idx * chunk_rows
-                for local_r in 0..dst.len() {
-                    let r = r_start + local_r
-                    let off = r * row_bytes
-                    let acc = dot_q8_0_q8_0_simd(w_blocks[off..(off + row_bytes)], qx_v, blocks_per_row)
-                    dst[local_r] = if bias is .Some(b) { acc + b[r] } else { acc }
-                }
+                matvec_q8_rows(w_blocks, blocks_per_row, chunk_idx * chunk_rows, x_qv, x_sv, bias, mut dst)
             })
         }
         .Q4_0 { blocks, blocks_per_row } => {
+            let x_q = Vec.filled<u8>(cols, 0u8)
+            let x_s = Vec.filled<f32>(blocks_per_row, 0.0f32)
+            quantize_activation_q8_split(x, mut x_q.view_of_mut(), mut x_s.view_of_mut())
+            let x_qv = x_q.view_of()
+            let x_sv = x_s.view_of()
             let w_blocks = blocks.view_of()
             let row_bytes = blocks_per_row * Q4_0_BLOCK_BYTES
             std.tasks.par_for_chunks_mut(mut out, chunk_rows, { chunk_idx, mut dst =>
                 let r_start = chunk_idx * chunk_rows
                 for local_r in 0..dst.len() {
                     let r = r_start + local_r
-                    let off = r * row_bytes
-                    let acc = dot_q4_0_f32(w_blocks[off..(off + row_bytes)], x, blocks_per_row)
+                    let acc = dot_q4_0_prequant_simd(w_blocks, r * row_bytes, x_qv, x_sv, blocks_per_row)
                     dst[local_r] = if bias is .Some(b) { acc + b[r] } else { acc }
                 }
             })
@@ -340,13 +544,14 @@ pub fn WeightMatrix.matvec_par(w: WeightMatrix, x: [f32], bias: Option<[f32]>, m
     }
 }
 
-/// Multi-core parallel batched sequence projection `[seq_len, cols] -> [seq_len, rows]`.
+/// Multi-core parallel 4-token-tiled sequence projection `[seq_len, cols] -> [seq_len, rows]`.
+@overflow(wrap)
 pub fn WeightMatrix.matmul_seq_par(w: WeightMatrix, x: [f32], seq_len: u64, bias: Option<[f32]>, mut out: [f32]) needs { std.tasks.Tasks } fails { TensorError } {
     if x.len() != seq_len * w.cols || out.len() != seq_len * w.rows {
         fail .ShapeMismatch { detail: "matmul_seq_par mismatch: seq=$seq_len W=[${w.rows},${w.cols}]" }
     }
     let width = std.tasks.Tasks.width()
-    if width <= 1u64 {
+    if width <= 1u64 || (seq_len * w.rows * w.cols) < 524288u64 {
         w.matmul_seq(x, seq_len, bias, mut out)?
         return
     }
@@ -358,47 +563,125 @@ pub fn WeightMatrix.matmul_seq_par(w: WeightMatrix, x: [f32], seq_len: u64, bias
         }
         return
     }
-    // Parallelize cleanly across sequence positions (disjoint output spans of `w.rows` floats each).
     let rows = w.rows
     let cols = w.cols
+    // Group tokens into coarse chunks of multiples of 4 so each worker does 4-token register-tiled GEMM
+    // with minimal PoolTasks dispatch overhead and 4x lower weight bandwidth!
+    let raw_tpc = (seq_len + width * 2u64 - 1u64) / (width * 2u64)
+    let toks_per_chunk = std.num.max(4u64, ((raw_tpc + 3u64) / 4u64) * 4u64)
+    let chunk_floats = toks_per_chunk * rows
+
     match w.storage {
         .F32 { data } => {
             let w_slice = data.view_of()
-            std.tasks.par_for_chunks_mut(mut out, rows, { t, mut dst =>
-                let x_off = t * cols
-                let xt = x[x_off..(x_off + cols)]
-                for r in 0..rows {
-                    let start = r * cols
-                    let acc = dot_f32_simd(w_slice[start..(start + cols)], xt)
-                    dst[r] = if bias is .Some(b) { acc + b[r] } else { acc }
+            std.tasks.par_for_chunks_mut(mut out, chunk_floats, { chunk_idx, mut dst =>
+                let t_base = chunk_idx * toks_per_chunk
+                let local_toks = dst.len() / rows
+                let lt = 0u64
+                while lt + 4u64 <= local_toks {
+                    let x0 = (t_base + lt) * cols
+                    let o0 = lt * rows
+                    let o1 = o0 + rows
+                    let o2 = o1 + rows
+                    let o3 = o2 + rows
+                    for r in 0..rows {
+                        let (s0, s1, s2, s3) = dot_f32_4tokens_simd(w_slice, r * cols, x, x0, cols)
+                        if bias is .Some(b) {
+                            let bv = b[r]
+                            dst[o0 + r] = s0 + bv
+                            dst[o1 + r] = s1 + bv
+                            dst[o2 + r] = s2 + bv
+                            dst[o3 + r] = s3 + bv
+                        } else {
+                            dst[o0 + r] = s0
+                            dst[o1 + r] = s1
+                            dst[o2 + r] = s2
+                            dst[o3 + r] = s3
+                        }
+                    }
+                    lt = lt + 4u64
+                }
+                while lt < local_toks {
+                    let x_off = (t_base + lt) * cols
+                    let o_off = lt * rows
+                    matvec_f32_rows(w_slice, cols, 0u64, x[x_off..(x_off + cols)], bias, mut dst[o_off..(o_off + rows)])
+                    lt = lt + 1u64
+                }
+            })
+        }
+        .F16 { data } => {
+            let w_bytes = data.view_of()
+            let row_b = cols * 2u64
+            std.tasks.par_for_chunks_mut(mut out, chunk_floats, { chunk_idx, mut dst =>
+                let t_base = chunk_idx * toks_per_chunk
+                let local_toks = dst.len() / rows
+                let lt = 0u64
+                while lt + 4u64 <= local_toks {
+                    let x0 = (t_base + lt) * cols
+                    let o0 = lt * rows
+                    let o1 = o0 + rows
+                    let o2 = o1 + rows
+                    let o3 = o2 + rows
+                    for r in 0..rows {
+                        let (s0, s1, s2, s3) = dot_f16_f32_4tokens_simd(w_bytes, r * row_b, x, x0, cols)
+                        if bias is .Some(b) {
+                            let bv = b[r]
+                            dst[o0 + r] = s0 + bv
+                            dst[o1 + r] = s1 + bv
+                            dst[o2 + r] = s2 + bv
+                            dst[o3 + r] = s3 + bv
+                        } else {
+                            dst[o0 + r] = s0
+                            dst[o1 + r] = s1
+                            dst[o2 + r] = s2
+                            dst[o3 + r] = s3
+                        }
+                    }
+                    lt = lt + 4u64
+                }
+                while lt < local_toks {
+                    let x_off = (t_base + lt) * cols
+                    let o_off = lt * rows
+                    matvec_f16_rows(w_bytes, cols, 0u64, x[x_off..(x_off + cols)], bias, mut dst[o_off..(o_off + rows)])
+                    lt = lt + 1u64
                 }
             })
         }
         .Q8_0 { blocks, blocks_per_row } => {
             let w_blocks = blocks.view_of()
             let row_bytes = blocks_per_row * Q8_0_BLOCK_BYTES
-            std.tasks.par_for_chunks_mut(mut out, rows, { t, mut dst =>
-                let x_off = t * cols
-                let qx = std.bytes.Bytes.with_capacity(blocks_per_row * Q8_0_BLOCK_BYTES)
-                quantize_row_q8_0_into(x[x_off..(x_off + cols)], mut qx)
-                let qx_v = qx.view_of()
-                for r in 0..rows {
-                    let off = r * row_bytes
-                    let acc = dot_q8_0_q8_0_simd(w_blocks[off..(off + row_bytes)], qx_v, blocks_per_row)
-                    dst[r] = if bias is .Some(b) { acc + b[r] } else { acc }
+            std.tasks.par_for_chunks_mut(mut out, chunk_floats, { chunk_idx, mut dst =>
+                let t_base = chunk_idx * toks_per_chunk
+                let local_toks = dst.len() / rows
+                let x_q = Vec.filled<u8>(cols, 0u8)
+                let x_s = Vec.filled<f32>(blocks_per_row, 0.0f32)
+                for lt in 0..local_toks {
+                    let x_off = (t_base + lt) * cols
+                    let o_off = lt * rows
+                    quantize_activation_q8_split(x[x_off..(x_off + cols)], mut x_q.view_of_mut(), mut x_s.view_of_mut())
+                    for r in 0..rows {
+                        let acc = dot_q8_0_prequant_simd(w_blocks, r * row_bytes, x_q, x_s, blocks_per_row)
+                        dst[o_off + r] = if bias is .Some(b) { acc + b[r] } else { acc }
+                    }
                 }
             })
         }
         .Q4_0 { blocks, blocks_per_row } => {
             let w_blocks = blocks.view_of()
             let row_bytes = blocks_per_row * Q4_0_BLOCK_BYTES
-            std.tasks.par_for_chunks_mut(mut out, rows, { t, mut dst =>
-                let x_off = t * cols
-                let xt = x[x_off..(x_off + cols)]
-                for r in 0..rows {
-                    let off = r * row_bytes
-                    let acc = dot_q4_0_f32(w_blocks[off..(off + row_bytes)], xt, blocks_per_row)
-                    dst[r] = if bias is .Some(b) { acc + b[r] } else { acc }
+            std.tasks.par_for_chunks_mut(mut out, chunk_floats, { chunk_idx, mut dst =>
+                let t_base = chunk_idx * toks_per_chunk
+                let local_toks = dst.len() / rows
+                let x_q = Vec.filled<u8>(cols, 0u8)
+                let x_s = Vec.filled<f32>(blocks_per_row, 0.0f32)
+                for lt in 0..local_toks {
+                    let x_off = (t_base + lt) * cols
+                    let o_off = lt * rows
+                    quantize_activation_q8_split(x[x_off..(x_off + cols)], mut x_q.view_of_mut(), mut x_s.view_of_mut())
+                    for r in 0..rows {
+                        let acc = dot_q4_0_prequant_simd(w_blocks, r * row_bytes, x_q, x_s, blocks_per_row)
+                        dst[o_off + r] = if bias is .Some(b) { acc + b[r] } else { acc }
+                    }
                 }
             })
         }

@@ -7,6 +7,77 @@ pub enum RopeLayout {
     SplitHalf
 }
 
+/// Precomputed Rotary Position Embedding sin/cos table (zero `pow()` / `sin_cos()` during inference!).
+pub struct RopeTable {
+    pub max_pos: u64
+    pub pairs: u64
+    pub cos: Vec<f32>
+    pub sin: Vec<f32>
+}
+
+pub fn RopeTable.new(max_pos: u64, rotary_dim: u64, theta: f32) -> RopeTable {
+    let pairs = rotary_dim / 2u64
+    let cos = Vec.filled<f32>(max_pos * pairs, 1.0f32)
+    let sin = Vec.filled<f32>(max_pos * pairs, 0.0f32)
+    if pairs == 0u64 || max_pos == 0u64 {
+        return RopeTable { max_pos, pairs, cos, sin }
+    }
+    let inv_freq = Vec.with_capacity<f64>(pairs)
+    let theta_f = theta.to_f64()
+    let rdim_f = (pairs * 2u64).to_f64()
+    for p in 0..pairs {
+        let exp = (2u64 * p).to_f64() / rdim_f
+        inv_freq.push(1.0f64 / std.f64.pow(theta_f, exp))
+    }
+    for pos in 0..max_pos {
+        let pos_f = pos.to_f64()
+        let base = pos * pairs
+        for p in 0..pairs {
+            let angle = (pos_f * inv_freq[p]).to_f32()
+            let (sv, cv) = std.f32.sin_cos(angle)
+            sin[base + p] = sv
+            cos[base + p] = cv
+        }
+    }
+    RopeTable { max_pos, pairs, cos, sin }
+}
+
+/// Apply precomputed RoPE to one head starting at `offset` in place (zero trig calls!).
+@overflow(wrap)
+pub fn apply_rope_table_at(mut buf: [f32], offset: u64, pos: u64, table: RopeTable, layout: RopeLayout) {
+    let pairs = table.pairs
+    if pairs == 0u64 || pos >= table.max_pos {
+        return
+    }
+    let base = pos * pairs
+    match layout {
+        .Interleaved => {
+            for p in 0..pairs {
+                let cos_v = table.cos[base + p]
+                let sin_v = table.sin[base + p]
+                let i0 = offset + 2u64 * p
+                let i1 = i0 + 1u64
+                let x0 = buf[i0]
+                let x1 = buf[i1]
+                buf[i0] = x0 * cos_v - x1 * sin_v
+                buf[i1] = x0 * sin_v + x1 * cos_v
+            }
+        }
+        .SplitHalf => {
+            for p in 0..pairs {
+                let cos_v = table.cos[base + p]
+                let sin_v = table.sin[base + p]
+                let i0 = offset + p
+                let i1 = i0 + pairs
+                let x0 = buf[i0]
+                let x1 = buf[i1]
+                buf[i0] = x0 * cos_v - x1 * sin_v
+                buf[i1] = x1 * cos_v + x0 * sin_v
+            }
+        }
+    }
+}
+
 /// Exact PyTorch `F.conv1d` over channel-first input `[in_ch, in_len]` with weights `[out_ch, in_ch, kernel]`.
 /// Returns flattened `[out_ch, out_len]` where `out_len = (in_len + 2*padding - kernel) / stride + 1`.
 pub fn conv1d(
@@ -46,7 +117,6 @@ pub fn conv1d(
                 let in_base = ic * in_len
                 let w_base = w_oc_base + ic * kernel
                 if t_start >= 0i64 && (t_start + kernel.to_i64()) <= in_len_i {
-                    // Fast SIMD path when kernel window lies completely inside unpadded input.
                     let in_off = in_base + t_start.to_u64()
                     acc = acc + dot_f32_simd(input[in_off..(in_off + kernel)], weight[w_base..(w_base + kernel)])
                 } else {
@@ -64,7 +134,127 @@ pub fn conv1d(
     (out, out_len)
 }
 
+/// Pack channel-first `[in_ch, in_len]` into contiguous im2col matrix `[out_len, in_ch * kernel]`.
+@overflow(wrap)
+priv fn build_im2col_unpadded(
+    input: [f32],
+    in_ch: u64,
+    in_len: u64,
+    kernel: u64,
+    stride: u64,
+    out_len: u64,
+) -> Vec<f32> {
+    let cols = in_ch * kernel
+    let col_buf = Vec.filled<f32>(out_len * cols, 0.0f32)
+    for t in 0..out_len {
+        let t_base = t * cols
+        let t_in = t * stride
+        for ic in 0..in_ch {
+            let src_off = ic * in_len + t_in
+            let dst_off = t_base + ic * kernel
+            for k in 0..kernel {
+                col_buf[dst_off + k] = input[src_off + k]
+            }
+        }
+    }
+    col_buf
+}
+
+/// Multi-core Im2Col + 4-token-tiled AVX2 SIMD `conv1d` outputting token-major `[out_len, out_ch]`.
+/// Eliminates scalar `kernel=3/7` loops AND eliminates post-stem transpose!
+@overflow(wrap)
+pub fn conv1d_par_seq_major(
+    input: [f32],
+    in_ch: u64,
+    in_len: u64,
+    weight: [f32],
+    bias: Option<[f32]>,
+    out_ch: u64,
+    kernel: u64,
+    stride: u64,
+) -> (Vec<f32>, u64) needs { std.tasks.Tasks } fails { TensorError } {
+    if stride == 0u64 || kernel == 0u64 || in_len < kernel {
+        fail .ShapeMismatch { detail: "conv1d_par_seq_major invalid dims" }
+    }
+    let cols = in_ch * kernel
+    if input.len() != in_ch * in_len || weight.len() != out_ch * cols {
+        fail .ShapeMismatch { detail: "conv1d_par_seq_major input/weight mismatch" }
+    }
+    let out_len = (in_len - kernel) / stride + 1u64
+    let im2col = build_im2col_unpadded(input, in_ch, in_len, kernel, stride, out_len)
+    let im_v = im2col.view_of()
+    let out = Vec.filled<f32>(out_len * out_ch, 0.0f32)
+    let width = std.tasks.Tasks.width()
+    let raw_tpc = (out_len + width * 2u64 - 1u64) / (width * 2u64)
+    let toks_per_chunk = std.num.max(4u64, ((raw_tpc + 3u64) / 4u64) * 4u64)
+    let chunk_floats = toks_per_chunk * out_ch
+
+    if width <= 1u64 || out_len < 8u64 {
+        let t = 0u64
+        while t + 4u64 <= out_len {
+            let x0 = t * cols
+            let o0 = t * out_ch
+            let o1 = o0 + out_ch
+            let o2 = o1 + out_ch
+            let o3 = o2 + out_ch
+            for oc in 0..out_ch {
+                let (s0, s1, s2, s3) = dot_f32_4tokens_simd(weight, oc * cols, im_v, x0, cols)
+                let bv = if bias is .Some(b) { b[oc] } else { 0.0f32 }
+                out[o0 + oc] = s0 + bv
+                out[o1 + oc] = s1 + bv
+                out[o2 + oc] = s2 + bv
+                out[o3 + oc] = s3 + bv
+            }
+            t = t + 4u64
+        }
+        while t < out_len {
+            let x_off = t * cols
+            let o_off = t * out_ch
+            for oc in 0..out_ch {
+                let acc = dot_f32_simd(weight[(oc * cols)..((oc + 1u64) * cols)], im_v[x_off..(x_off + cols)])
+                out[o_off + oc] = if bias is .Some(b) { acc + b[oc] } else { acc }
+            }
+            t = t + 1u64
+        }
+        return (out, out_len)
+    }
+
+    std.tasks.par_for_chunks_mut(mut out.view_of_mut(), chunk_floats, { chunk_idx, mut dst =>
+        let t_base = chunk_idx * toks_per_chunk
+        let local_toks = dst.len() / out_ch
+        let lt = 0u64
+        while lt + 4u64 <= local_toks {
+            let x0 = (t_base + lt) * cols
+            let o0 = lt * out_ch
+            let o1 = o0 + out_ch
+            let o2 = o1 + out_ch
+            let o3 = o2 + out_ch
+            for oc in 0..out_ch {
+                let (s0, s1, s2, s3) = dot_f32_4tokens_simd(weight, oc * cols, im_v, x0, cols)
+                let bv = if bias is .Some(b) { b[oc] } else { 0.0f32 }
+                dst[o0 + oc] = s0 + bv
+                dst[o1 + oc] = s1 + bv
+                dst[o2 + oc] = s2 + bv
+                dst[o3 + oc] = s3 + bv
+            }
+            lt = lt + 4u64
+        }
+        while lt < local_toks {
+            let x_off = (t_base + lt) * cols
+            let o_off = lt * out_ch
+            for oc in 0..out_ch {
+                let acc = dot_f32_simd(weight[(oc * cols)..((oc + 1u64) * cols)], im_v[x_off..(x_off + cols)])
+                dst[o_off + oc] = if bias is .Some(b) { acc + b[oc] } else { acc }
+            }
+            lt = lt + 1u64
+        }
+    })
+    (out, out_len)
+}
+
 /// Multi-core parallel `conv1d` distributing output channels across `std.tasks.Tasks` workers.
+/// Automatically upgrades unpadded multi-channel short-kernel convolutions (`conv2`/`conv3`) to Im2Col + AVX2 SIMD!
+@overflow(wrap)
 pub fn conv1d_par(
     input: [f32],
     in_ch: u64,
@@ -87,6 +277,20 @@ pub fn conv1d_par(
         fail .ShapeMismatch { detail: "conv1d_par input/weight size mismatch" }
     }
     let out_len = (padded_len - kernel) / stride + 1u64
+
+    // Fast Im2Col + 4-token-tiled AVX2 SIMD path for multi-channel short-kernel convolutions (e.g. Moonshine conv2/conv3).
+    if padding == 0u64 && in_ch >= 4u64 && kernel < 16u64 {
+        let (seq_out, seq_len) = conv1d_par_seq_major(input, in_ch, in_len, weight, bias, out_ch, kernel, stride)?
+        let ch_out = Vec.filled<f32>(out_ch * seq_len, 0.0f32)
+        for t in 0..seq_len {
+            let t_off = t * out_ch
+            for oc in 0..out_ch {
+                ch_out[oc * seq_len + t] = seq_out[t_off + oc]
+            }
+        }
+        return (ch_out, seq_len)
+    }
+
     if out_ch < 8u64 || std.tasks.Tasks.width() <= 1u64 {
         return conv1d(input, in_ch, in_len, weight, bias, out_ch, kernel, stride, padding)?
     }
@@ -123,12 +327,39 @@ pub fn conv1d_par(
 }
 
 /// Transpose `[channels, seq_len]` channel-first tensor to `[seq_len, channels]` token-major layout.
+@overflow(wrap)
 pub fn transpose_ch_seq_to_seq_ch(src: [f32], channels: u64, seq_len: u64) -> Vec<f32> {
     let out = Vec.filled<f32>(channels * seq_len, 0.0f32)
     for c in 0..channels {
         let c_off = c * seq_len
         for t in 0..seq_len {
             out[t * channels + c] = src[c_off + t]
+        }
+    }
+    out
+}
+
+/// Transpose `[seq_len, num_heads * head_dim]` into head-contiguous `[num_heads, seq_len, head_dim]`.
+@overflow(wrap)
+pub fn transpose_seq_to_head_major(src: [f32], seq_len: u64, num_heads: u64, head_dim: u64) -> Vec<f32> {
+    let model_dim = num_heads * head_dim
+    let out = Vec.filled<f32>(num_heads * seq_len * head_dim, 0.0f32)
+    let out_m = out.view_of_mut()
+    for h in 0..num_heads {
+        let h_dst_base = h * seq_len * head_dim
+        let h_src_off = h * head_dim
+        for t in 0..seq_len {
+            let src_off = t * model_dim + h_src_off
+            let dst_off = h_dst_base + t * head_dim
+            let d = 0u64
+            while d + 8u64 <= head_dim {
+                std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(src, src_off + d), mut out_m, dst_off + d)
+                d = d + 8u64
+            }
+            while d < head_dim {
+                out_m[dst_off + d] = src[src_off + d]
+                d = d + 1u64
+            }
         }
     }
     out
@@ -185,43 +416,99 @@ pub fn group_norm_in_place(
     }
 }
 
-/// Apply PyTorch LayerNorm (`(x - mean) / sqrt(var + eps) * weight + optional bias`) per row of width `dim`.
+/// Apply PyTorch LayerNorm (`(x - mean) / sqrt(var + eps) * weight + optional bias`) per row of width `dim` using AVX2 SIMD.
+@overflow(wrap)
 pub fn layer_norm_rows(x: [f32], seq_len: u64, dim: u64, weight: [f32], bias: Option<[f32]>, eps: f32, mut out: [f32]) {
-    let inv_d = 1.0f64 / dim.to_f64()
+    let inv_d = 1.0f32 / dim.to_f32()
     for t in 0..seq_len {
         let off = t * dim
-        let sum = 0.0f64
-        for i in 0..dim {
-            sum = sum + x[off + i].to_f64()
+        let sum_v = std.simd.f32x8.splat(0.0f32)
+        let i = 0u64
+        while i + 8u64 <= dim {
+            sum_v = std.simd.f32x8.add(sum_v, std.simd.f32x8.load_slice(x, off + i))
+            i = i + 8u64
+        }
+        let sum = std.simd.f32x8.reduce_add(sum_v)
+        while i < dim {
+            sum = sum + x[off + i]
+            i = i + 1u64
         }
         let mean = sum * inv_d
-        let var_sum = 0.0f64
-        for i in 0..dim {
-            let d = x[off + i].to_f64() - mean
-            var_sum = var_sum + d * d
+        let mean_v = std.simd.f32x8.splat(mean)
+        let var_v = std.simd.f32x8.splat(0.0f32)
+        let j = 0u64
+        while j + 8u64 <= dim {
+            let d = std.simd.f32x8.sub(std.simd.f32x8.load_slice(x, off + j), mean_v)
+            var_v = std.simd.f32x8.fma(d, d, var_v)
+            j = j + 8u64
         }
-        let inv_std = (1.0f64 / std.f64.sqrt(var_sum * inv_d + eps.to_f64())).to_f32()
-        let mean_f = mean.to_f32()
-        for i in 0..dim {
-            let norm = (x[off + i] - mean_f) * inv_std * weight[i]
-            out[off + i] = if bias is .Some(bv) { norm + bv[i] } else { norm }
+        let var_sum = std.simd.f32x8.reduce_add(var_v)
+        while j < dim {
+            let d = x[off + j] - mean
+            var_sum = var_sum + d * d
+            j = j + 1u64
+        }
+        let inv_std = 1.0f32 / std.f32.sqrt(var_sum * inv_d + eps)
+        let inv_v = std.simd.f32x8.splat(inv_std)
+        let k = 0u64
+        if bias is .Some(bv) {
+            while k + 8u64 <= dim {
+                let d = std.simd.f32x8.sub(std.simd.f32x8.load_slice(x, off + k), mean_v)
+                let scaled = std.simd.f32x8.mul(std.simd.f32x8.mul(d, inv_v), std.simd.f32x8.load_slice(weight, k))
+                let res = std.simd.f32x8.add(scaled, std.simd.f32x8.load_slice(bv, k))
+                std.simd.f32x8.store_slice(res, mut out, off + k)
+                k = k + 8u64
+            }
+            while k < dim {
+                out[off + k] = (x[off + k] - mean) * inv_std * weight[k] + bv[k]
+                k = k + 1u64
+            }
+        } else {
+            while k + 8u64 <= dim {
+                let d = std.simd.f32x8.sub(std.simd.f32x8.load_slice(x, off + k), mean_v)
+                let res = std.simd.f32x8.mul(std.simd.f32x8.mul(d, inv_v), std.simd.f32x8.load_slice(weight, k))
+                std.simd.f32x8.store_slice(res, mut out, off + k)
+                k = k + 8u64
+            }
+            while k < dim {
+                out[off + k] = (x[off + k] - mean) * inv_std * weight[k]
+                k = k + 1u64
+            }
         }
     }
 }
 
-/// Apply Llama/Qwen RMSNorm (`x / sqrt(mean(x^2) + eps) * weight`) per row of width `dim`.
+/// Apply Llama/Qwen RMSNorm (`x / sqrt(mean(x^2) + eps) * weight`) per row of width `dim` using AVX2 SIMD.
+@overflow(wrap)
 pub fn rms_norm_rows(x: [f32], seq_len: u64, dim: u64, weight: [f32], eps: f32, mut out: [f32]) {
-    let inv_d = 1.0f64 / dim.to_f64()
+    let inv_d = 1.0f32 / dim.to_f32()
     for t in 0..seq_len {
         let off = t * dim
-        let ss = 0.0f64
-        for i in 0..dim {
-            let v = x[off + i].to_f64()
-            ss = ss + v * v
+        let ss_v = std.simd.f32x8.splat(0.0f32)
+        let i = 0u64
+        while i + 8u64 <= dim {
+            let v = std.simd.f32x8.load_slice(x, off + i)
+            ss_v = std.simd.f32x8.fma(v, v, ss_v)
+            i = i + 8u64
         }
-        let scale = (1.0f64 / std.f64.sqrt(ss * inv_d + eps.to_f64())).to_f32()
-        for i in 0..dim {
-            out[off + i] = x[off + i] * scale * weight[i]
+        let ss = std.simd.f32x8.reduce_add(ss_v)
+        while i < dim {
+            let v = x[off + i]
+            ss = ss + v * v
+            i = i + 1u64
+        }
+        let scale = 1.0f32 / std.f32.sqrt(ss * inv_d + eps)
+        let sc_v = std.simd.f32x8.splat(scale)
+        let k = 0u64
+        while k + 8u64 <= dim {
+            let v = std.simd.f32x8.load_slice(x, off + k)
+            let w = std.simd.f32x8.load_slice(weight, k)
+            std.simd.f32x8.store_slice(std.simd.f32x8.mul(std.simd.f32x8.mul(v, sc_v), w), mut out, off + k)
+            k = k + 8u64
+        }
+        while k < dim {
+            out[off + k] = x[off + k] * scale * weight[k]
+            k = k + 1u64
         }
     }
 }
@@ -233,6 +520,24 @@ pub fn gelu_in_place(mut x: [f32]) {
         let v = x[i]
         x[i] = 0.5f32 * v * (1.0f32 + std.f32.erf(v * inv_sqrt2))
     }
+}
+
+/// Multi-core parallel exact GELU activation in place (`PoolTasks` across 16+ threads).
+pub fn gelu_in_place_par(mut x: [f32]) needs { std.tasks.Tasks } {
+    let n = x.len()
+    let width = std.tasks.Tasks.width()
+    if n < 16384u64 || width <= 1u64 {
+        gelu_in_place(mut x)
+        return
+    }
+    let chunk = std.num.max(2048u64, (n + width * 2u64 - 1u64) / (width * 2u64))
+    let inv_sqrt2 = 0.7071067811865475f32
+    std.tasks.par_for_chunks_mut(mut x, chunk, { _cidx, mut dst =>
+        for i in 0..dst.len() {
+            let v = dst[i]
+            dst[i] = 0.5f32 * v * (1.0f32 + std.f32.erf(v * inv_sqrt2))
+        }
+    })
 }
 
 /// SiLU / Swish activation (`x / (1 + exp(-x))`) in place.
@@ -251,6 +556,7 @@ pub fn tanh_in_place(mut x: [f32]) {
 }
 
 /// Numerically stable softmax in place over `x[0..len]`.
+@overflow(wrap)
 pub fn softmax_in_place_len(mut x: [f32], len: u64) {
     let n = std.num.min(len, x.len())
     if n == 0u64 {
@@ -270,8 +576,15 @@ pub fn softmax_in_place_len(mut x: [f32], len: u64) {
     }
     if sum > 0.0f32 {
         let inv = 1.0f32 / sum
-        for i in 0..n {
+        let inv_v = std.simd.f32x8.splat(inv)
+        let i = 0u64
+        while i + 8u64 <= n {
+            std.simd.f32x8.store_slice(std.simd.f32x8.mul(std.simd.f32x8.load_slice(x, i), inv_v), mut x, i)
+            i = i + 8u64
+        }
+        while i < n {
             x[i] = x[i] * inv
+            i = i + 1u64
         }
     }
 }
@@ -317,7 +630,6 @@ pub fn apply_rope_at(mut buf: [f32], offset: u64, head_dim: u64, pos: u64, rotar
 }
 
 /// Apply Partial Rotary Position Embeddings (RoPE) to one head vector in place.
-/// Only the first `rotary_dim` channels (must be even <= head.len()) are rotated; tail stays raw.
 pub fn apply_rope_head(mut head: [f32], pos: u64, rotary_dim: u64, theta: f32, layout: RopeLayout) {
     apply_rope_at(mut head, 0u64, head.len(), pos, rotary_dim, theta, layout)
 }
@@ -382,9 +694,8 @@ pub fn KvCache.append(mut c: KvCache, layer: u64, k_step: [f32], v_step: [f32]) 
     pos
 }
 
-/// Single-step causal multi-head / grouped-query attention using `KvCache`.
-/// `q_step`: `[num_heads * head_dim]` (already RoPE-rotated at `pos`).
-/// `out`: `[num_heads * head_dim]`.
+/// Single-step causal multi-head / grouped-query attention using `KvCache` + SIMD `axpy_f32_simd`.
+@overflow(wrap)
 pub fn causal_attention_from_cache(
     q_step: [f32],
     cache: KvCache,
@@ -400,6 +711,8 @@ pub fn causal_attention_from_cache(
     let step_dim = kv_heads * head_dim
     let layer_base = layer * cache.max_seq * step_dim
     let scale = 1.0f32 / std.f32.sqrt(head_dim.to_f32())
+    let k_view = cache.keys.view_of()
+    let v_view = cache.vals.view_of()
 
     for h in 0..num_heads {
         let q_off = h * head_dim
@@ -409,8 +722,7 @@ pub fn causal_attention_from_cache(
 
         for t in 0..seq_len {
             let k_off = layer_base + t * step_dim + kvh_off
-            let kh = cache.keys.view_of()[k_off..(k_off + head_dim)]
-            scores_scratch[t] = dot_f32_simd(qh, kh) * scale
+            scores_scratch[t] = dot_f32_simd(qh, k_view[k_off..(k_off + head_dim)]) * scale
         }
         softmax_in_place_len(mut scores_scratch, seq_len)
 
@@ -420,15 +732,72 @@ pub fn causal_attention_from_cache(
         for t in 0..seq_len {
             let w = scores_scratch[t]
             let v_off = layer_base + t * step_dim + kvh_off
-            for d in 0..head_dim {
-                out[q_off + d] = out[q_off + d] + w * cache.vals[v_off + d]
-            }
+            axpy_f32_simd(mut out, q_off, v_view, v_off, head_dim, w)
         }
     }
 }
 
-/// Bidirectional full-sequence multi-head attention (used by Moonshine Encoder).
-/// `q`, `k`, `v`, `out`: `[seq_len, num_heads * head_dim]` (with RoPE already applied to `q` and `k`).
+/// Multi-core head-contiguous bidirectional multi-head attention (`PoolTasks` + AVX2 `f32x8.fma`).
+@overflow(wrap)
+pub fn bidirectional_attention_par(
+    q: [f32],
+    k: [f32],
+    v: [f32],
+    seq_len: u64,
+    num_heads: u64,
+    head_dim: u64,
+    mut out: [f32],
+) needs { std.tasks.Tasks } {
+    if seq_len < 16u64 || std.tasks.Tasks.width() <= 1u64 {
+        bidirectional_attention(q, k, v, seq_len, num_heads, head_dim, mut out)
+        return
+    }
+    let model_dim = num_heads * head_dim
+    let scale = 1.0f32 / std.f32.sqrt(head_dim.to_f32())
+    // Pack K and V into head-contiguous `[num_heads, seq_len, head_dim]` so every head streams linearly in L1/L2!
+    let k_hm = transpose_seq_to_head_major(k, seq_len, num_heads, head_dim)
+    let v_hm = transpose_seq_to_head_major(v, seq_len, num_heads, head_dim)
+    let kv = k_hm.view_of()
+    let vv = v_hm.view_of()
+    let head_stride = seq_len * head_dim
+
+    let width = std.tasks.Tasks.width()
+    let toks_per_chunk = std.num.max(4u64, (seq_len + width * 2u64 - 1u64) / (width * 2u64))
+    let chunk_floats = toks_per_chunk * model_dim
+
+    std.tasks.par_for_chunks_mut(mut out, chunk_floats, { chunk_idx, mut dst =>
+        let t_base = chunk_idx * toks_per_chunk
+        let local_toks = dst.len() / model_dim
+        let scores = Vec.filled<f32>(seq_len, 0.0f32)
+        for lt in 0..local_toks {
+            let ti = t_base + lt
+            let q_row = ti * model_dim
+            let o_row = lt * model_dim
+            for h in 0..num_heads {
+                let h_off = h * head_dim
+                let qh = q[(q_row + h_off)..(q_row + h_off + head_dim)]
+                let hk_base = h * head_stride
+                for tj in 0..seq_len {
+                    let k_off = hk_base + tj * head_dim
+                    scores[tj] = dot_f32_simd(qh, kv[k_off..(k_off + head_dim)]) * scale
+                }
+                softmax_in_place_len(mut scores.view_of_mut(), seq_len)
+                let o_off = o_row + h_off
+                for d in 0..head_dim {
+                    dst[o_off + d] = 0.0f32
+                }
+                for tj in 0..seq_len {
+                    let w = scores[tj]
+                    let v_off = hk_base + tj * head_dim
+                    axpy_f32_simd(mut dst, o_off, vv, v_off, head_dim, w)
+                }
+            }
+        }
+    })
+}
+
+/// Bidirectional full-sequence multi-head attention (used by Moonshine Encoder for small sequences / tests).
+@overflow(wrap)
 pub fn bidirectional_attention(
     q: [f32],
     k: [f32],
@@ -459,15 +828,48 @@ pub fn bidirectional_attention(
             for tj in 0..seq_len {
                 let w = scores[tj]
                 let v_off = tj * model_dim + h_off
-                for d in 0..head_dim {
-                    out[o_off + d] = out[o_off + d] + w * v[v_off + d]
-                }
+                axpy_f32_simd(mut out, o_off, v, v_off, head_dim, w)
             }
         }
     }
 }
 
-/// Single-step decoder cross-attention against precomputed encoder K/V (`[enc_len, num_heads * head_dim]`).
+/// Single-step decoder cross-attention against head-contiguous `[num_heads, enc_len, head_dim]` K/V + SIMD AXPY.
+@overflow(wrap)
+pub fn cross_attention_step_head_major(
+    q_step: [f32],
+    enc_k_hm: [f32],
+    enc_v_hm: [f32],
+    enc_len: u64,
+    num_heads: u64,
+    head_dim: u64,
+    mut scores_scratch: [f32],
+    mut out: [f32],
+) {
+    let head_stride = enc_len * head_dim
+    let scale = 1.0f32 / std.f32.sqrt(head_dim.to_f32())
+    for h in 0..num_heads {
+        let h_off = h * head_dim
+        let qh = q_step[h_off..(h_off + head_dim)]
+        let hk_base = h * head_stride
+        for te in 0..enc_len {
+            let k_off = hk_base + te * head_dim
+            scores_scratch[te] = dot_f32_simd(qh, enc_k_hm[k_off..(k_off + head_dim)]) * scale
+        }
+        softmax_in_place_len(mut scores_scratch, enc_len)
+        for d in 0..head_dim {
+            out[h_off + d] = 0.0f32
+        }
+        for te in 0..enc_len {
+            let w = scores_scratch[te]
+            let v_off = hk_base + te * head_dim
+            axpy_f32_simd(mut out, h_off, enc_v_hm, v_off, head_dim, w)
+        }
+    }
+}
+
+/// Single-step decoder cross-attention against `[enc_len, num_heads * head_dim]` K/V + SIMD AXPY.
+@overflow(wrap)
 pub fn cross_attention_step(
     q_step: [f32],
     enc_k: [f32],
@@ -494,14 +896,13 @@ pub fn cross_attention_step(
         for te in 0..enc_len {
             let w = scores_scratch[te]
             let v_off = te * model_dim + h_off
-            for d in 0..head_dim {
-                out[h_off + d] = out[h_off + d] + w * enc_v[v_off + d]
-            }
+            axpy_f32_simd(mut out, h_off, enc_v, v_off, head_dim, w)
         }
     }
 }
 
 /// Sliding-window multi-head attention (`|ti - tj| <= window_radius`) for Moonshine v2 ergodic streaming ($O(N \cdot W)$).
+@overflow(wrap)
 pub fn sliding_window_attention(
     q: [f32],
     k: [f32],
@@ -539,9 +940,7 @@ pub fn sliding_window_attention(
                 let w = scores[idx]
                 let tj = lo + idx
                 let v_off = tj * model_dim + h_off
-                for d in 0..head_dim {
-                    out[o_off + d] = out[o_off + d] + w * v[v_off + d]
-                }
+                axpy_f32_simd(mut out, o_off, v, v_off, head_dim, w)
             }
         }
     }

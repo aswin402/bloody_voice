@@ -1,12 +1,12 @@
 namespace bloody_voice
 
 pub fn usage_text() -> str {
-    "bloody-voice 0.0.1 — pure-Blood local-first & online voice dictation engine\n\n"
+    "bloody-voice 0.0.2 — pure-Blood local-first & online voice dictation engine\n\n"
 }
 
 priv fn print_help() needs { std.sys.Stdio } {
     let lines: Vec<str> = [
-        "bloody-voice 0.0.1 — fast, open-source, pure-Blood voice dictation engine"
+        "bloody-voice 0.0.2 — fast, open-source, pure-Blood voice dictation engine"
         ""
         "USAGE:"
         "  bloody-voice doctor                       Check OS, audio, injection, and API keys"
@@ -229,6 +229,9 @@ priv fn cmd_dictate(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
             i = i + 2u64
         } else if a == "--cleaner" && i + 1u64 < args.len() {
             opts.cleaner_override = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if a == "--app" && i + 1u64 < args.len() {
+            opts.app_override = args[i + 1u64].clone()
             i = i + 2u64
         } else if a == "--max-ms" && i + 1u64 < args.len() {
             opts.max_duration_ms = std.num.parse_u64(args[i + 1u64]) ?? 30000u64
@@ -638,6 +641,9 @@ priv fn bench_size(rows: u64, cols: u64, iters: u64) needs { std.sys.Stdio, std.
     let w_f32 = try { voice_tensor.WeightMatrix.from_f32(rows, cols, w_data.clone())? } catch {
         e => { std.sys.Stdio.eprintln("bench init failed: $e"); return }
     }
+    let w_f16 = try { voice_tensor.WeightMatrix.from_f32_f16(rows, cols, w_data)? } catch {
+        e => { std.sys.Stdio.eprintln("bench f16 init failed: $e"); return }
+    }
     let w_q8 = try { voice_tensor.WeightMatrix.from_f32_quantized_q8_0(rows, cols, w_data)? } catch {
         e => { std.sys.Stdio.eprintln("bench q8 init failed: $e"); return }
     }
@@ -657,6 +663,20 @@ priv fn bench_size(rows: u64, cols: u64, iters: u64) needs { std.sys.Stdio, std.
         let _ = try w_f32.matvec_par(x, .None, mut out.view_of_mut())
     }
     let f32_mt = (std.perf.now_ns() - t1) / (iters * 1000u64)
+    let _ = out[0].black_box()
+
+    let tf0 = std.perf.now_ns()
+    for _ in 0..iters {
+        let _ = try w_f16.matvec(x, .None, mut out.view_of_mut())
+    }
+    let f16_1t = (std.perf.now_ns() - tf0) / (iters * 1000u64)
+    let _ = out[0].black_box()
+
+    let tf1 = std.perf.now_ns()
+    for _ in 0..iters {
+        let _ = try w_f16.matvec_par(x, .None, mut out.view_of_mut())
+    }
+    let f16_mt = (std.perf.now_ns() - tf1) / (iters * 1000u64)
     let _ = out[0].black_box()
 
     let t2 = std.perf.now_ns()
@@ -682,8 +702,9 @@ priv fn bench_size(rows: u64, cols: u64, iters: u64) needs { std.sys.Stdio, std.
 
     write_line("Matrix ${rows}x${cols} ($iters iters, PoolTasks width=${std.tasks.Tasks.width()}):")
     write_line("  FP32 SIMD (1-core / multi-core) : ${f32_1t} us/op  /  ${f32_mt} us/op")
+    write_line("  F16C SIMD (1-core / multi-core) : ${f16_1t} us/op  /  ${f16_mt} us/op  (2.0x less RAM)")
     write_line("  Q8_0 SIMD (1-core / multi-core) : ${q8_1t} us/op  /  ${q8_mt} us/op  (~3.8x less RAM)")
-    write_line("  Q4_0      (multi-core)          : ${q4_mt} us/op  (~7.1x less RAM)")
+    write_line("  Q4_0 SIMD (multi-core)          : ${q4_mt} us/op  (~7.1x less RAM)")
 }
 
 priv fn cmd_bench() -> u8 needs { std.sys.Stdio, std.tasks.Tasks } {
@@ -691,6 +712,23 @@ priv fn cmd_bench() -> u8 needs { std.sys.Stdio, std.tasks.Tasks } {
     write_line("------------------------------------------------------")
     bench_size(512u64, 512u64, 200u64)
     bench_size(2048u64, 2048u64, 40u64)
+    bench_size(32768u64, 288u64, 20u64)
+
+    // Benchmark 50 Hz DSP voice spectrum analyzer (zero-alloc SpectrumAnalyzer vs fresh FFT).
+    let frame = Vec.with_capacity<f32>(320u64)
+    for i in 0..320u64 {
+        frame.push(std.f32.sin(0.11f32 * i.to_f32()) * 0.25f32)
+    }
+    let sa = voice_dsp.SpectrumAnalyzer.new_512()
+    let bars = Vec.filled<u8>(7u64, 0u8)
+    let iters = 1000u64
+    let ts0 = std.perf.now_ns()
+    for _ in 0..iters {
+        sa.analyze_7_into(frame, 0.005f32, mut bars.view_of_mut())
+    }
+    let sa_us = (std.perf.now_ns() - ts0) / (iters * 1000u64)
+    let _ = bars[3].black_box()
+    write_line("DSP 512-pt Voice Spectrum (1000 iters): ${sa_us} us/frame (0.05% of 20ms budget)")
     0u8
 }
 

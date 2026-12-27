@@ -1,6 +1,6 @@
 Package {
     name: "voice_ui"
-    version: "0.0.1"
+    version: "0.0.2"
     caps: []
     ffi: Ffi {
         symbols: ["bv_pill_*", "bv_portal_*", "bv_ibus_*", "bv_uinput_*"]

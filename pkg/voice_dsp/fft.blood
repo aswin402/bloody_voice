@@ -33,7 +33,9 @@ priv fn is_power_of_two(n: u64) -> bool {
     n > 0u64 && (n & (n - 1u64)) == 0u64
 }
 
-/// In-place iterative Cooley-Tukey Radix-2 FFT. Requires `data.len()` to be a power of 2.
+/// In-place iterative Cooley-Tukey Radix-2 FFT with hoisted stage twiddles (~9x fewer `sin_cos` calls!).
+/// Requires `data.len()` to be a power of 2.
+@overflow(wrap)
 pub fn fft_radix2_in_place(mut data: [Complex]) fails { std.Malformed } {
     let n = data.len()
     if !is_power_of_two(n) {
@@ -59,24 +61,23 @@ pub fn fft_radix2_in_place(mut data: [Complex]) fails { std.Malformed } {
         }
     }
 
-    // Butterfly stages.
+    // Butterfly stages: compute each twiddle factor (c, s) ONCE per k, then sweep all blocks `start`.
     let len = 2u64
     while len <= n {
         let half = len >> 1u64
         let angle_step = -std.f32.TAU / len.to_f32()
-        let start = 0u64
-        while start < n {
-            for k in 0..half {
-                let angle = angle_step * k.to_f32()
-                let (s, c) = std.f32.sin_cos(angle)
+        for k in 0..half {
+            let (s, c) = std.f32.sin_cos(angle_step * k.to_f32())
+            let start = 0u64
+            while start < n {
                 let u = data[start + k]
                 let v = data[start + k + half]
                 let tr = v.re * c - v.im * s
                 let ti = v.re * s + v.im * c
                 data[start + k] = Complex { re: u.re + tr, im: u.im + ti }
                 data[start + k + half] = Complex { re: u.re - tr, im: u.im - ti }
+                start = start + len
             }
-            start = start + len
         }
         len = len << 1u64
     }
@@ -141,6 +142,128 @@ priv fn band_to_0_100(spec: [f32], lo: u64, hi: u64, gate_sq: f32, overall: f32)
     std.f32.round(blended * 100.0f32).to_u8()
 }
 
+/// Zero-allocation reusable 512-pt FFT + Hann window speech spectrum analyzer for the 50 Hz daemon loop!
+/// Precomputes bit-reversal indices, Hann window, and all FFT twiddles once (zero `sin_cos()` or heap allocs per frame!).
+pub struct SpectrumAnalyzer {
+    priv n_fft: u64
+    priv hann_320: Vec<f32>
+    priv bitrev: Vec<u64>
+    priv tw_cos: Vec<f32>
+    priv tw_sin: Vec<f32>
+    priv buf: Vec<Complex>
+    priv spec: Vec<f32>
+}
+
+pub fn SpectrumAnalyzer.new_512() -> SpectrumAnalyzer {
+    let n = 512u64
+    let bitrev = Vec.filled<u64>(n, 0u64)
+    let j = 0u64
+    for i in 0..n {
+        bitrev[i] = j
+        let bit = n >> 1u64
+        while bit > 0u64 && (j & bit) != 0u64 {
+            j = j ^ bit
+            bit = bit >> 1u64
+        }
+        j = j ^ bit
+    }
+    // Store stage twiddles sequentially: sum_{s=1..9} 2^(s-1) = 511 entries.
+    let tw_cos = Vec.with_capacity<f32>(n)
+    let tw_sin = Vec.with_capacity<f32>(n)
+    let len = 2u64
+    while len <= n {
+        let half = len >> 1u64
+        let angle_step = -std.f32.TAU / len.to_f32()
+        for k in 0..half {
+            let (s, c) = std.f32.sin_cos(angle_step * k.to_f32())
+            tw_cos.push(c)
+            tw_sin.push(s)
+        }
+        len = len << 1u64
+    }
+    SpectrumAnalyzer {
+        n_fft: n
+        hann_320: hann_window(FRAME_SAMPLES_20MS)
+        bitrev
+        tw_cos
+        tw_sin
+        buf: Vec.filled<Complex>(n, Complex.new(0.0f32, 0.0f32))
+        spec: Vec.filled<f32>(n / 2u64 + 1u64, 0.0f32)
+    }
+}
+
+/// Compute 7 live symmetrical speech-frequency bar heights (0..100) into `out_bars` with zero trig calls!
+@overflow(wrap)
+pub fn SpectrumAnalyzer.analyze_7_into(mut sa: SpectrumAnalyzer, frame: [f32], noise_floor: f32, mut out_bars: [u8]) {
+    if out_bars.len() < 7u64 {
+        return
+    }
+    let rms = frame_rms(frame)
+    let overall_u8 = voice_level_0_100(rms, noise_floor)
+    if overall_u8 == 0u8 || frame.len() == 0u64 {
+        for i in 0..7u64 { out_bars[i] = 0u8 }
+        return
+    }
+
+    let n = sa.n_fft
+    let n_copy = std.num.min(frame.len(), n)
+    let use_pre_hann = n_copy == sa.hann_320.len()
+    // Fill bit-reversed input directly (skips separate bit-reversal swap pass!).
+    for i in 0..n {
+        let rev = sa.bitrev[i]
+        let sample = if rev < n_copy {
+            let w = if use_pre_hann { sa.hann_320[rev] } else { 1.0f32 }
+            frame[rev] * w
+        } else {
+            0.0f32
+        }
+        sa.buf[i] = Complex.new(sample, 0.0f32)
+    }
+
+    let tw_off = 0u64
+    let len = 2u64
+    while len <= n {
+        let half = len >> 1u64
+        for k in 0..half {
+            let c = sa.tw_cos[tw_off + k]
+            let s = sa.tw_sin[tw_off + k]
+            let start = 0u64
+            while start < n {
+                let u = sa.buf[start + k]
+                let v = sa.buf[start + k + half]
+                let tr = v.re * c - v.im * s
+                let ti = v.re * s + v.im * c
+                sa.buf[start + k] = Complex { re: u.re + tr, im: u.im + ti }
+                sa.buf[start + k + half] = Complex { re: u.re - tr, im: u.im - ti }
+                start = start + len
+            }
+        }
+        tw_off = tw_off + half
+        len = len << 1u64
+    }
+
+    let bins = n / 2u64 + 1u64
+    for k in 0..bins {
+        sa.spec[k] = sa.buf[k].mag_sq()
+    }
+
+    let gate = std.num.max(0.0045f32, noise_floor * 1.55f32)
+    let gate_sq = gate * gate
+    let overall = overall_u8.to_f32() / 100.0f32
+    let b_core = band_to_0_100(sa.spec, 3u64, 15u64, gate_sq, overall)
+    let b_inner = band_to_0_100(sa.spec, 15u64, 38u64, gate_sq, overall)
+    let b_mid = band_to_0_100(sa.spec, 38u64, 84u64, gate_sq, overall)
+    let b_outer = band_to_0_100(sa.spec, 84u64, 192u64, gate_sq, overall)
+
+    out_bars[0] = b_outer
+    out_bars[1] = b_mid
+    out_bars[2] = b_inner
+    out_bars[3] = b_core
+    out_bars[4] = b_inner
+    out_bars[5] = b_mid
+    out_bars[6] = b_outer
+}
+
 /// Compute 7 live symmetrical speech-frequency bar heights (0..100) from a 20 ms 16 kHz mic frame.
 /// Returns all zeros when the frame is below the adaptive room noise floor (zero phantom jitter).
 pub fn voice_spectrum_7(frame: [f32], noise_floor: f32) -> Vec<u8> {
@@ -165,11 +288,6 @@ pub fn voice_spectrum_7(frame: [f32], noise_floor: f32) -> Vec<u8> {
     let gate_sq = gate * gate
     let overall = overall_u8.to_f32() / 100.0f32
 
-    // 512-pt FFT @ 16 kHz -> 31.25 Hz/bin:
-    //   core  (idx 3)   : 94..470 Hz    (vocal fundamental / syllable beat)
-    //   inner (idx 2,4) : 470..1190 Hz  (primary vowel formants)
-    //   mid   (idx 1,5) : 1190..2625 Hz (upper speech formants)
-    //   outer (idx 0,6) : 2625..6000 Hz (consonants & sibilants)
     let b_core = band_to_0_100(spec, 3u64, 15u64, gate_sq, overall)
     let b_inner = band_to_0_100(spec, 15u64, 38u64, gate_sq, overall)
     let b_mid = band_to_0_100(spec, 38u64, 84u64, gate_sq, overall)

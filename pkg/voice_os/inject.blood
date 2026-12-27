@@ -289,6 +289,14 @@ pub fn detect_active_app(info: PlatformInfo) -> str needs { std.sys.Env, std.sys
                     }
                 }
             }
+            // GNOME / Wayland XWayland focused window fallback (identifies VS Code, Obsidian, Slack, Chrome, etc.).
+            if std.sys.Env.var("DISPLAY").is_some() && info.inject_tool == "xdotool" {
+                let cls = (run_capture_stdout(["xdotool", "getwindowfocus", "getwindowclassname"]) ?? "").trim()
+                let low = voice_core.ascii_lower(cls)
+                if !low.is_empty() && !low.contains("mutter") && !low.contains("gnome-shell") {
+                    return cls
+                }
+            }
             ""
         }
         _ => ""

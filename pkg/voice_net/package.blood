@@ -1,6 +1,6 @@
 Package {
     name: "voice_net"
-    version: "0.0.1"
+    version: "0.0.2"
     caps: [.Net, .Process, .Fs, .Env, .Clock, .Random]
     deps: [
         Dep { name: "voice_dsp", caps: [] }

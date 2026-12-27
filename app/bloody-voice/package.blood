@@ -1,6 +1,6 @@
 Package {
     name: "bloody_voice"
-    version: "0.0.1"
+    version: "0.0.2"
     entry: "bloody_voice.main"
     caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Scheduler]
     deps: [

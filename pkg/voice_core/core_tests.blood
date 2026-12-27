@@ -53,6 +53,17 @@ test "tier0 cleaner removes fillers, stutters, and resolves backtracking" {
 
     let stutter = tier0_clean("the the quick brown fox", .Casual)
     assert stutter == "the quick brown fox"
+
+    // Adverbial "actually" must NEVER corrupt normal English sentences.
+    assert tier0_clean("This new engine is actually really good", .Dictate) == "This new engine is actually really good."
+    // Explicit comma-paused or "actually make it" backtracking still works.
+    assert tier0_clean("meet at 2, actually make it 3", .Dictate) == "Meet at 3."
+    // Parenthetical fillers must not leave orphan commas; standalone punct attaches cleanly.
+    assert tier0_clean("I, uh, think we should ship it", .Dictate) == "I think we should ship it."
+    assert tier0_clean("hello , world !", .Dictate) == "Hello, world!"
+    // Phrase-level repetition loops collapse cleanly; pronoun I and multi-sentence caps work.
+    assert tier0_clean("Can you say what it is? Can you say what it is? Yes.", .Dictate) == "Can you say what it is? Yes."
+    assert tier0_clean("when i test this i'm happy. next sentence?", .Dictate) == "When I test this I'm happy. Next sentence?"
 }
 
 test "dictionary replacement and snippet expansion work case-insensitively" {

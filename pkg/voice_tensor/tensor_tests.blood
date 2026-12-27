@@ -194,5 +194,29 @@ test "multi-core PoolTasks matvec_par, matmul_seq_par, and conv1d_par match sing
         for i in 0..y_ser.len() {
             assert std.f32.abs(y_ser[i] - y_par[i]) < 0.00001f32
         }
+
+        // F16C SIMD matvec/matmul_seq parity + RopeTable parity
+        let w_f16 = WeightMatrix.from_f32_f16(rows, cols, w_data)?
+        let p_f16 = Vec.filled<f32>(rows, 0.0f32)
+        w_f16.matvec_par(x, .Some(bias), mut p_f16.view_of_mut())?
+        for r in 0..rows {
+            assert std.f32.abs(s_f32[r] - p_f16[r]) < 0.02f32
+        }
+        let s_f16_seq = Vec.filled<f32>(seq * rows, 0.0f32)
+        let p_f16_seq = Vec.filled<f32>(seq * rows, 0.0f32)
+        w_f16.matmul_seq(x_seq, seq, .Some(bias), mut s_f16_seq.view_of_mut())?
+        w_f16.matmul_seq_par(x_seq, seq, .Some(bias), mut p_f16_seq.view_of_mut())?
+        for i in 0..s_f16_seq.len() {
+            assert std.f32.abs(s_f16_seq[i] - p_f16_seq[i]) < 0.0001f32
+        }
+
+        let rtbl = RopeTable.new(32u64, 12u64, 10000.0f32)
+        let h_a = pseudo_vec(16u64, 123u64)
+        let h_b = h_a.clone()
+        apply_rope_at(mut h_a.view_of_mut(), 0u64, 16u64, 11u64, 12u64, 10000.0f32, .Interleaved)
+        apply_rope_table_at(mut h_b.view_of_mut(), 0u64, 11u64, rtbl, .Interleaved)
+        for i in 0..16u64 {
+            assert std.f32.abs(h_a[i] - h_b[i]) < 0.0001f32
+        }
     }
 }

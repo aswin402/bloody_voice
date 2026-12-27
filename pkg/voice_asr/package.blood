@@ -1,6 +1,6 @@
 Package {
     name: "voice_asr"
-    version: "0.0.1"
+    version: "0.0.2"
     caps: [.Fs, .Scheduler]
     deps: [
         Dep { name: "voice_dsp", caps: [] }

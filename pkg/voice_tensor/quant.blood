@@ -1,0 +1,215 @@
+namespace voice_tensor
+
+/// GGML Q8_0 block group size (32 weights per block).
+pub const QK8_0: u64 = 32u64
+/// Byte size of one Q8_0 block: 2-byte f16 scale + 32 int8 weights = 34 bytes.
+pub const Q8_0_BLOCK_BYTES: u64 = 34u64
+
+/// GGML Q4_0 block group size (32 weights per block).
+pub const QK4_0: u64 = 32u64
+/// Byte size of one Q4_0 block: 2-byte f16 scale + 16 packed nibble bytes = 18 bytes.
+pub const Q4_0_BLOCK_BYTES: u64 = 18u64
+
+/// Scalar reference dot product for correctness tests.
+pub fn dot_f32_scalar(a: [f32], b: [f32]) -> f32 {
+    let n = std.num.min(a.len(), b.len())
+    let sum = 0.0f32
+    for i in 0..n {
+        sum = sum + a[i] * b[i]
+    }
+    sum
+}
+
+/// Hardware-accelerated 2x-unrolled 8-wide SIMD FP32 dot product (`std.simd.f32x8.fma`).
+pub fn dot_f32_simd(a: [f32], b: [f32]) -> f32 {
+    let n = std.num.min(a.len(), b.len())
+    let acc0 = std.simd.f32x8.splat(0.0f32)
+    let acc1 = std.simd.f32x8.splat(0.0f32)
+    let i = 0u64
+    while i + 16u64 <= n {
+        let va0 = std.simd.f32x8.load_slice(a, i)
+        let vb0 = std.simd.f32x8.load_slice(b, i)
+        let va1 = std.simd.f32x8.load_slice(a, i + 8u64)
+        let vb1 = std.simd.f32x8.load_slice(b, i + 8u64)
+        acc0 = std.simd.f32x8.fma(va0, vb0, acc0)
+        acc1 = std.simd.f32x8.fma(va1, vb1, acc1)
+        i = i + 16u64
+    }
+    while i + 8u64 <= n {
+        let va = std.simd.f32x8.load_slice(a, i)
+        let vb = std.simd.f32x8.load_slice(b, i)
+        acc0 = std.simd.f32x8.fma(va, vb, acc0)
+        i = i + 8u64
+    }
+    let sum = std.simd.f32x8.reduce_add(std.simd.f32x8.add(acc0, acc1))
+    while i < n {
+        sum = sum + a[i] * b[i]
+        i += 1u64
+    }
+    sum
+}
+
+/// Quantize a slice whose length is a multiple of 32 into GGML `Q8_0` blocks (f16 scale + 32 i8).
+pub fn quantize_row_q8_0_into(src: [f32], mut dst: std.bytes.Bytes) {
+    let n_blocks = src.len() / QK8_0
+    for b in 0..n_blocks {
+        let base = b * QK8_0
+        let amax = 0.0f32
+        for k in 0..QK8_0 {
+            let v = std.f32.abs(src[base + k])
+            if v > amax {
+                amax = v
+            }
+        }
+        let scale = amax / 127.0f32
+        let inv_scale = if scale > 0.0f32 { 1.0f32 / scale } else { 0.0f32 }
+        dst.push_u16_le(f32_to_f16_bits(scale))
+        for k in 0..QK8_0 {
+            let q = std.f32.clamp(std.f32.round(src[base + k] * inv_scale), -127.0f32, 127.0f32).to_i8()
+            dst.push_byte(q.to_u8())
+        }
+    }
+}
+
+/// Dequantize GGML `Q8_0` blocks back to dense `Vec<f32>`.
+pub fn dequantize_q8_0(blocks: [u8], elem_count: u64) -> Vec<f32> fails { TensorError } {
+    if (elem_count % QK8_0) != 0u64 {
+        fail .ShapeMismatch { detail: "Q8_0 elem_count ($elem_count) must be a multiple of 32" }
+    }
+    let n_blocks = elem_count / QK8_0
+    if blocks.len() < n_blocks * Q8_0_BLOCK_BYTES {
+        fail .MalformedFormat { detail: "truncated Q8_0 buffer" }
+    }
+    let out = Vec.with_capacity<f32>(elem_count)
+    for b in 0..n_blocks {
+        let off = b * Q8_0_BLOCK_BYTES
+        let lo = blocks[off].to_u16()
+        let hi = blocks[off + 1u64].to_u16()
+        let scale = f16_bits_to_f32(lo | (hi << 8u16))
+        for k in 0..QK8_0 {
+            let q = blocks[off + 2u64 + k].to_i8().to_f32()
+            out.push(q * scale)
+        }
+    }
+    out
+}
+
+/// Hardware-accelerated 4x-unrolled Q8_0 x Q8_0 dot product using Blood's `std.simd.i8x32.sdot`.
+pub fn dot_q8_0_q8_0_simd(w_blocks: [u8], x_blocks: [u8], n_blocks: u64) -> f32 {
+    let total0 = 0.0f32
+    let total1 = 0.0f32
+    let zero = std.simd.i32x8.splat(0i32)
+    let b = 0u64
+    while b + 4u64 <= n_blocks {
+        let o0 = b * Q8_0_BLOCK_BYTES
+        let o1 = o0 + Q8_0_BLOCK_BYTES
+        let o2 = o1 + Q8_0_BLOCK_BYTES
+        let o3 = o2 + Q8_0_BLOCK_BYTES
+
+        let ws0 = f16_bits_to_f32(w_blocks[o0].to_u16() | (w_blocks[o0 + 1u64].to_u16() << 8u16))
+        let xs0 = f16_bits_to_f32(x_blocks[o0].to_u16() | (x_blocks[o0 + 1u64].to_u16() << 8u16))
+        let s0 = std.simd.i32x8.reduce_add(std.simd.i8x32.sdot(zero, std.simd.i8x32.load(w_blocks, o0 + 2u64), std.simd.i8x32.load(x_blocks, o0 + 2u64)))
+
+        let ws1 = f16_bits_to_f32(w_blocks[o1].to_u16() | (w_blocks[o1 + 1u64].to_u16() << 8u16))
+        let xs1 = f16_bits_to_f32(x_blocks[o1].to_u16() | (x_blocks[o1 + 1u64].to_u16() << 8u16))
+        let s1 = std.simd.i32x8.reduce_add(std.simd.i8x32.sdot(zero, std.simd.i8x32.load(w_blocks, o1 + 2u64), std.simd.i8x32.load(x_blocks, o1 + 2u64)))
+
+        let ws2 = f16_bits_to_f32(w_blocks[o2].to_u16() | (w_blocks[o2 + 1u64].to_u16() << 8u16))
+        let xs2 = f16_bits_to_f32(x_blocks[o2].to_u16() | (x_blocks[o2 + 1u64].to_u16() << 8u16))
+        let s2 = std.simd.i32x8.reduce_add(std.simd.i8x32.sdot(zero, std.simd.i8x32.load(w_blocks, o2 + 2u64), std.simd.i8x32.load(x_blocks, o2 + 2u64)))
+
+        let ws3 = f16_bits_to_f32(w_blocks[o3].to_u16() | (w_blocks[o3 + 1u64].to_u16() << 8u16))
+        let xs3 = f16_bits_to_f32(x_blocks[o3].to_u16() | (x_blocks[o3 + 1u64].to_u16() << 8u16))
+        let s3 = std.simd.i32x8.reduce_add(std.simd.i8x32.sdot(zero, std.simd.i8x32.load(w_blocks, o3 + 2u64), std.simd.i8x32.load(x_blocks, o3 + 2u64)))
+
+        total0 = total0 + s0.to_f32() * (ws0 * xs0) + s2.to_f32() * (ws2 * xs2)
+        total1 = total1 + s1.to_f32() * (ws1 * xs1) + s3.to_f32() * (ws3 * xs3)
+        b = b + 4u64
+    }
+    let total = total0 + total1
+    while b < n_blocks {
+        let off = b * Q8_0_BLOCK_BYTES
+        let ws = f16_bits_to_f32(w_blocks[off].to_u16() | (w_blocks[off + 1u64].to_u16() << 8u16))
+        let xs = f16_bits_to_f32(x_blocks[off].to_u16() | (x_blocks[off + 1u64].to_u16() << 8u16))
+        let wv = std.simd.i8x32.load(w_blocks, off + 2u64)
+        let xv = std.simd.i8x32.load(x_blocks, off + 2u64)
+        let acc = std.simd.i8x32.sdot(zero, wv, xv)
+        let isum = std.simd.i32x8.reduce_add(acc)
+        total = total + isum.to_f32() * (ws * xs)
+        b += 1u64
+    }
+    total
+}
+
+/// Quantize a slice whose length is a multiple of 32 into GGML `Q4_0` blocks (f16 scale + 16 packed nibble bytes).
+pub fn quantize_row_q4_0_into(src: [f32], mut dst: std.bytes.Bytes) {
+    let n_blocks = src.len() / QK4_0
+    for b in 0..n_blocks {
+        let base = b * QK4_0
+        let amax = 0.0f32
+        let signed_max = 0.0f32
+        for k in 0..QK4_0 {
+            let v = src[base + k]
+            let av = std.f32.abs(v)
+            if av > amax {
+                amax = av
+                signed_max = v
+            }
+        }
+        let scale = signed_max / -8.0f32
+        let inv_scale = if scale != 0.0f32 { 1.0f32 / scale } else { 0.0f32 }
+        dst.push_u16_le(f32_to_f16_bits(scale))
+        // GGML Q4_0 layout: low nibble = index j (0..16), high nibble = index j + 16 (16..32).
+        for j in 0..16u64 {
+            let x0 = src[base + j] * inv_scale
+            let x1 = src[base + j + 16u64] * inv_scale
+            let q0 = std.f32.clamp(std.f32.floor(x0 + 8.5f32), 0.0f32, 15.0f32).to_u8()
+            let q1 = std.f32.clamp(std.f32.floor(x1 + 8.5f32), 0.0f32, 15.0f32).to_u8()
+            dst.push_byte((q0 & 0x0Fu8) | ((q1 & 0x0Fu8) << 4u8))
+        }
+    }
+}
+
+/// Dequantize GGML `Q4_0` blocks back to dense `Vec<f32>`.
+pub fn dequantize_q4_0(blocks: [u8], elem_count: u64) -> Vec<f32> fails { TensorError } {
+    if (elem_count % QK4_0) != 0u64 {
+        fail .ShapeMismatch { detail: "Q4_0 elem_count ($elem_count) must be a multiple of 32" }
+    }
+    let n_blocks = elem_count / QK4_0
+    if blocks.len() < n_blocks * Q4_0_BLOCK_BYTES {
+        fail .MalformedFormat { detail: "truncated Q4_0 buffer" }
+    }
+    let out = Vec.filled<f32>(elem_count, 0.0f32)
+    for b in 0..n_blocks {
+        let off = b * Q4_0_BLOCK_BYTES
+        let scale = f16_bits_to_f32(blocks[off].to_u16() | (blocks[off + 1u64].to_u16() << 8u16))
+        let base = b * QK4_0
+        for j in 0..16u64 {
+            let packed = blocks[off + 2u64 + j]
+            let q0 = (packed & 0x0Fu8).to_i32() - 8i32
+            let q1 = ((packed >> 4u8) & 0x0Fu8).to_i32() - 8i32
+            out[base + j] = q0.to_f32() * scale
+            out[base + j + 16u64] = q1.to_f32() * scale
+        }
+    }
+    out
+}
+
+/// Direct on-the-fly Q4_0 x f32 dot product without materializing a dequantized weight row.
+pub fn dot_q4_0_f32(w_blocks: [u8], x: [f32], n_blocks: u64) -> f32 {
+    let total = 0.0f32
+    for b in 0..n_blocks {
+        let off = b * Q4_0_BLOCK_BYTES
+        let scale = f16_bits_to_f32(w_blocks[off].to_u16() | (w_blocks[off + 1u64].to_u16() << 8u16))
+        let base = b * QK4_0
+        let block_sum = 0.0f32
+        for j in 0..16u64 {
+            let packed = w_blocks[off + 2u64 + j]
+            let q0 = ((packed & 0x0Fu8).to_i32() - 8i32).to_f32()
+            let q1 = (((packed >> 4u8) & 0x0Fu8).to_i32() - 8i32).to_f32()
+            block_sum = block_sum + q0 * x[base + j] + q1 * x[base + j + 16u64]
+        }
+        total = total + block_sum * scale
+    }
+    total
+}

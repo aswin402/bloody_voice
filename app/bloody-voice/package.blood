@@ -1,0 +1,17 @@
+Package {
+    name: "bloody_voice"
+    version: "0.0.1"
+    entry: "bloody_voice.main"
+    caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Scheduler]
+    deps: [
+        Dep { name: "voice_dsp", caps: [] }
+        Dep { name: "voice_core", caps: [] }
+        Dep { name: "voice_config", caps: [.Fs, .Env, .Clock] }
+        Dep { name: "voice_net", caps: [.Net, .Process, .Fs, .Env, .Clock, .Random] }
+        Dep { name: "voice_os", caps: [.Fs, .Process, .Env, .Net, .Clock] }
+        Dep { name: "voice_tensor", caps: [.Fs, .Scheduler] }
+        Dep { name: "voice_tok", caps: [.Fs] }
+        Dep { name: "voice_asr", caps: [.Fs, .Scheduler] }
+        Dep { name: "voice_ui", caps: [], allow_ffi: true }
+    ]
+}

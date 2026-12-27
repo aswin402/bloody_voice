@@ -1,0 +1,1303 @@
+namespace bloody_voice
+
+/// Options parsed for a single dictation run (`bloody-voice dictate`).
+pub struct DictateOptions {
+    pub wav_file: str = ""
+    pub mode_override: str = ""
+    pub asr_override: str = ""
+    pub model_override: str = ""
+    pub cleaner_override: str = ""
+    pub whisper_mode: bool = false
+    pub think_mode: bool = false
+    pub max_duration_ms: u64 = 30000u64
+    pub stdout_only: bool = false
+    pub no_history: bool = false
+    pub workspace_root: str = "."
+}
+
+/// Dispatch ASR transcription across pure-Blood local Moonshine or online providers (`auto` prefers local).
+pub fn transcribe_with_provider(
+    config: voice_config.Config,
+    provider: str,
+    model: str,
+    samples_16k: [f32],
+    vocab: [str],
+    language: str,
+) -> str needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks, voice_net.HttpTransport } fails { voice_core.VoiceError } {
+    let p = voice_core.ascii_lower(provider.trim())
+    if p == "moonshine" || p == "local" {
+        let dir = voice_config.resolve_moonshine_dir(config)
+        return voice_asr.transcribe_moonshine_dir(dir, samples_16k, config.quantize_q8)?
+    }
+    if p == "auto" {
+        let dir = voice_config.resolve_moonshine_dir(config)
+        if voice_asr.inspect_model_dir(dir).is_ready() {
+            return voice_asr.transcribe_moonshine_dir(dir, samples_16k, config.quantize_q8)?
+        }
+        // Fall back to configured online provider if no local Moonshine weights are installed yet.
+        if voice_config.resolve_api_key("groq").is_some() {
+            return transcribe_with_provider(config, "groq", model, samples_16k, vocab, language)?
+        }
+        if voice_config.resolve_api_key("deepgram").is_some() {
+            return transcribe_with_provider(config, "deepgram", model, samples_16k, vocab, language)?
+        }
+        if voice_config.resolve_api_key("openai").is_some() {
+            return transcribe_with_provider(config, "openai", model, samples_16k, vocab, language)?
+        }
+        fail .ProviderNotConfigured {
+            provider: "auto (place Moonshine weights in $dir or set GROQ_API_KEY / DEEPGRAM_API_KEY / OPENAI_API_KEY)"
+        }
+    }
+    if p == "groq" {
+        let .Some(key) = voice_config.resolve_api_key("groq") else {
+            fail .ProviderNotConfigured { provider: "groq (set GROQ_API_KEY)" }
+        }
+        return voice_net.transcribe_whisper_compat(
+            "https://api.groq.com/openai/v1/audio/transcriptions",
+            key,
+            model,
+            samples_16k,
+            vocab,
+            language,
+        )?
+    }
+    if p == "openai" {
+        let .Some(key) = voice_config.resolve_api_key("openai") else {
+            fail .ProviderNotConfigured { provider: "openai (set OPENAI_API_KEY)" }
+        }
+        return voice_net.transcribe_whisper_compat(
+            "https://api.openai.com/v1/audio/transcriptions",
+            key,
+            model,
+            samples_16k,
+            vocab,
+            language,
+        )?
+    }
+    if p == "deepgram" {
+        let .Some(key) = voice_config.resolve_api_key("deepgram") else {
+            fail .ProviderNotConfigured { provider: "deepgram (set DEEPGRAM_API_KEY)" }
+        }
+        let dg_model = if model == "whisper-large-v3-turbo" { "nova-3" } else { model }
+        return voice_net.transcribe_deepgram(key, dg_model, samples_16k, language)?
+    }
+    fail .ProviderNotConfigured {
+        provider: "$provider (supported: auto, moonshine, groq, deepgram, openai)"
+    }
+}
+
+/// Dispatch text cleanup across Tier-0 deterministic, pure-Blood local SLM, local Ollama TCP, or cloud LLMs.
+pub fn clean_with_provider(
+    config: voice_config.Config,
+    cleaner_provider: str,
+    raw: str,
+    ctx: voice_core.AppContext,
+    mode: voice_core.DictationMode,
+    vocab: [str],
+    hint: str,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.tasks.Tasks, voice_net.HttpTransport } fails { voice_core.VoiceError } {
+    let p = voice_core.ascii_lower(cleaner_provider.trim())
+    if p.is_empty() || p == "tier0" || p == "local" {
+        return voice_core.tier0_clean(raw, mode)
+    }
+    if p == "slm" {
+        let dir = voice_config.resolve_slm_dir(config)
+        return voice_asr.clean_slm_dir(dir, raw, mode, config.quantize_q8)?
+    }
+    if p == "ollama" {
+        return voice_net.clean_with_ollama_local(config.ollama_port, config.cleaner_model, raw, ctx, mode, vocab, hint)?
+    }
+    let .Some(endpoint) = voice_net.llm_endpoint_for(p) else {
+        fail .ProviderNotConfigured { provider: "$cleaner_provider (supported: tier0, slm, ollama, groq, cerebras, fireworks, openai)" }
+    }
+    let .Some(key) = voice_config.resolve_api_key(p) else {
+        fail .ProviderNotConfigured { provider: "$p (set matching *_API_KEY env var)" }
+    }
+    voice_net.clean_with_chat_api(
+        voice_net.ChatEndpoint {
+            url: endpoint
+            api_key: key
+            model: config.cleaner_model.clone()
+        },
+        raw,
+        ctx,
+        mode,
+        vocab,
+        hint,
+    )?
+}
+
+/// Run the cleanup pipeline directly on text, optionally reusing a preloaded warm `SlmModel`.
+pub fn clean_text_end_to_end_with_slm(
+    config: voice_config.Config,
+    ctx: voice_core.AppContext,
+    raw: str,
+    mode: voice_core.DictationMode,
+    cleaner_override: str,
+    date_str: str,
+    warm_slm: Option<voice_asr.SlmModel>,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.tasks.Tasks, voice_net.HttpTransport } fails { voice_core.VoiceError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    let dict = config.dict_entries()
+    let snippets = config.snippet_entries()
+    if voice_core.expand_snippet(trimmed, snippets, date_str, ctx.app_name) is .Some(expanded) {
+        return expanded
+    }
+    if mode == .Raw {
+        return trimmed
+    }
+    let pre = voice_core.apply_dictionary(trimmed, dict)
+    let tagged = if mode == .Code {
+        voice_core.tag_workspace_files(pre, ctx.workspace_files)
+    } else {
+        pre
+    }
+    let vocab = voice_core.collect_vocab_hints(dict)
+    let cleaner = if cleaner_override.is_empty() { config.cleaner_provider.clone() } else { cleaner_override.clone() }
+    let cleaner_low = voice_core.ascii_lower(cleaner.trim())
+    let cleaned = if cleaner_low == "slm" && warm_slm is .Some(slm) {
+        voice_asr.clean_slm_with_model(slm, tagged, mode)?
+    } else {
+        clean_with_provider(config, cleaner, tagged, ctx, mode, vocab, "")?
+    }
+    voice_core.apply_dictionary(cleaned.trim(), dict)
+}
+
+/// Run the cleanup pipeline directly on text (supports snippets, dictionary, @file tagging, Tier-0, SLM, and cloud).
+pub fn clean_text_end_to_end(
+    config: voice_config.Config,
+    ctx: voice_core.AppContext,
+    raw: str,
+    mode: voice_core.DictationMode,
+    cleaner_override: str,
+    date_str: str,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.tasks.Tasks, voice_net.HttpTransport } fails { voice_core.VoiceError } {
+    clean_text_end_to_end_with_slm(config, ctx, raw, mode, cleaner_override, date_str, .None)?
+}
+
+/// Switch the active local ASR (`moonshine`), local SLM (`qwen2`/`llama`/`smollm`), or provider mode in `config`.
+pub fn apply_model_switch(
+    mut config: voice_config.Config,
+    target: str,
+) -> str needs { std.sys.Env, std.sys.Fs } fails { voice_core.VoiceError } {
+    let trimmed = target.trim()
+    let low = voice_core.ascii_lower(trimmed)
+    if low == "tier0" {
+        config.cleaner_provider = "tier0"
+        return "cleaner -> tier0 (<1ms deterministic)"
+    }
+    if low == "auto" {
+        config.asr_provider = "auto"
+        return "asr -> auto (prefers local Moonshine, falls back to online)"
+    }
+    if low == "groq" || low == "deepgram" || low == "openai" {
+        config.asr_provider = low.clone()
+        return "asr -> $low (online)"
+    }
+    if low == "ollama" || low == "cerebras" || low == "fireworks" {
+        config.cleaner_provider = low.clone()
+        return "cleaner -> $low"
+    }
+
+    let dir = voice_config.resolve_model_target(trimmed)
+    let status = voice_asr.inspect_model_dir(dir)
+    if !status.is_ready() {
+        fail .ProviderNotConfigured {
+            provider: "local model '$trimmed' not installed at $dir (run `bloody-voice model pull $trimmed --use`)"
+        }
+    }
+    let label = voice_config.model_dir_basename(dir)
+    if status.role == "asr" {
+        config.moonshine_model_dir = dir
+        config.asr_provider = "moonshine"
+        return "asr -> $label (local ${status.model_type})"
+    }
+    if status.role == "slm" {
+        config.slm_model_dir = dir
+        config.cleaner_provider = "slm"
+        return "cleaner -> $label (local ${status.model_type} SLM)"
+    }
+    fail .ParseError {
+        detail: "unsupported local model_type '${status.model_type}' in $dir (supported ASR: moonshine; supported SLM: qwen2, qwen3, llama, mistral, smollm)"
+    }
+}
+
+/// Execute one complete dictation session, reusing a preloaded warm `MoonshineModel` when available.
+pub fn execute_dictation_with_model(
+    cfg: voice_config.Config,
+    info: voice_os.PlatformInfo,
+    opts: DictateOptions,
+    warm_moonshine: Option<voice_asr.MoonshineModel>,
+) -> (voice_core.Transcript, Vec<f32>) needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Net,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+    voice_net.HttpTransport,
+} fails { voice_core.VoiceError } {
+    let samples = if !opts.wav_file.is_empty() {
+        let bytes = std.sys.Fs.read(opts.wav_file) catch {
+            e => fail .AudioCaptureFailed { detail: "cannot read wav '${opts.wav_file}': $e" }
+        }
+        let wav = voice_dsp.decode_wav(bytes) catch {
+            e => fail .AudioCaptureFailed { detail: "invalid wav '${opts.wav_file}': $e" }
+        }
+        wav.into_16k_mono()
+    } else {
+        let rec_opts = voice_os.RecordOptions {
+            whisper_mode: opts.whisper_mode || cfg.whisper_mode
+            think_mode: opts.think_mode || cfg.think_mode
+            max_duration_ms: opts.max_duration_ms
+            stop_on_silence: true
+        }
+        std.sys.Stdio.eprintln("[bloody_voice] Listening via ${info.capture_tool}... (speak now; pauses auto-stop)")
+        voice_os.record_microphone(info, rec_opts)?
+    }
+
+    if samples.len() == 0u64 {
+        fail .EmptyAudio
+    }
+
+    let asr_name = if opts.asr_override.is_empty() { cfg.asr_provider.clone() } else { opts.asr_override.clone() }
+    let cleaner_name = if opts.cleaner_override.is_empty() { cfg.cleaner_provider.clone() } else { opts.cleaner_override.clone() }
+    let default_mode = voice_core.DictationMode.from_str(cfg.default_mode) ?? .Dictate
+
+    let prelim_mode = if !opts.mode_override.is_empty() {
+        voice_core.DictationMode.from_str(opts.mode_override) ?? default_mode
+    } else {
+        default_mode
+    }
+
+    let ctx = voice_os.probe_context(info, opts.workspace_root, prelim_mode == .Command)
+    let resolved_mode = if !opts.mode_override.is_empty() {
+        prelim_mode
+    } else {
+        voice_core.resolve_mode_for_app(ctx.app_name, cfg.profile_entries(), default_mode)
+    }
+
+    let dict = cfg.dict_entries()
+    let vocab = voice_core.collect_vocab_hints(dict)
+    let audio_ms = (samples.len() * 1000u64) / voice_dsp.TARGET_SAMPLE_RATE.to_u64()
+
+    let asr_low = voice_core.ascii_lower(asr_name.trim())
+    let infer_t0 = std.perf.now_ns()
+    let raw = if !opts.model_override.trim().is_empty() {
+        let dir = voice_config.resolve_model_target(opts.model_override)
+        let load_t0 = std.perf.now_ns()
+        let model = voice_asr.MoonshineModel.load_dir(dir, cfg.quantize_q8) catch {
+            e => fail .ParseError { detail: "local ASR load failed ($dir): $e" }
+        }
+        let load_ms = (std.perf.now_ns() - load_t0) / 1000000u64
+        let inf_t0 = std.perf.now_ns()
+        let txt = model.transcribe(samples) catch {
+            e => fail .ParseError { detail: "local ASR inference failed: $e" }
+        }
+        let inf_ms = (std.perf.now_ns() - inf_t0) / 1000000u64
+        std.sys.Stdio.eprintln("[bloody_voice] model=${voice_config.model_dir_basename(dir)} load=${load_ms}ms infer=${inf_ms}ms (q8=${cfg.quantize_q8})")
+        txt
+    } else if (asr_low == "moonshine" || asr_low == "local" || asr_low == "auto") && warm_moonshine is .Some(model) {
+        model.transcribe(samples) catch {
+            e => fail .ParseError { detail: "moonshine inference failed: $e" }
+        }
+    } else if asr_low == "moonshine" || asr_low == "local" {
+        let dir = voice_config.resolve_moonshine_dir(cfg)
+        let load_t0 = std.perf.now_ns()
+        let model = voice_asr.MoonshineModel.load_dir(dir, cfg.quantize_q8) catch {
+            e => fail .ParseError { detail: "moonshine load failed: $e" }
+        }
+        let load_ms = (std.perf.now_ns() - load_t0) / 1000000u64
+        let inf_t0 = std.perf.now_ns()
+        let txt = model.transcribe(samples) catch {
+            e => fail .ParseError { detail: "moonshine inference failed: $e" }
+        }
+        let inf_ms = (std.perf.now_ns() - inf_t0) / 1000000u64
+        std.sys.Stdio.eprintln("[bloody_voice] moonshine load=${load_ms}ms infer=${inf_ms}ms (q8=${cfg.quantize_q8})")
+        txt
+    } else {
+        transcribe_with_provider(cfg, asr_name, cfg.asr_model, samples, vocab, cfg.language)?
+    }
+    let _ = infer_t0
+    let (date_str, ts_str) = voice_config.current_date_and_timestamp()
+    let cleaned = clean_text_end_to_end(cfg, ctx, raw, resolved_mode, cleaner_name, date_str)?
+    let words = voice_core.count_words(cleaned)
+    let wpm = voice_core.compute_wpm(words, audio_ms)
+
+    let transcript = voice_core.Transcript {
+        raw: raw.trim()
+        cleaned: cleaned.clone()
+        language: cfg.language.clone()
+        audio_ms
+        wpm
+        asr_provider: asr_name.clone()
+        cleaner_provider: cleaner_name.clone()
+    }
+
+    if !opts.stdout_only && cfg.auto_inject && !cleaned.is_empty() {
+        let outcome = voice_os.inject_text(info, cleaned)?
+        match outcome {
+            .CopiedToClipboardOnly => {
+                std.sys.Stdio.eprintln("[bloody_voice] Copied to clipboard (paste with Ctrl+V; install ydotool or wtype for direct typing).")
+            }
+            _ => {}
+        }
+    }
+
+    if cfg.save_history && !opts.no_history && !cleaned.is_empty() {
+        let hpath = voice_config.history_path()
+        let entry = voice_config.HistoryEntry {
+            timestamp: ts_str
+            app: ctx.app_name.clone()
+            mode: resolved_mode.as_str()
+            asr_provider: asr_name
+            cleaner_provider: cleaner_name
+            audio_ms
+            words
+            wpm
+            raw: raw.trim()
+            cleaned
+        }
+        try {
+            voice_config.append_history_at(hpath, entry)?
+        } catch {
+            std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("[bloody_voice] warning: could not write history ($kind)")
+            std.Malformed { .. } => std.sys.Stdio.eprintln("[bloody_voice] warning: history file is not valid UTF-8")
+        }
+    }
+
+    (transcript, samples)
+}
+
+/// Execute one complete dictation session from WAV file or live mic -> DSP -> ASR -> Cleanup -> Inject -> History.
+pub fn execute_dictation(
+    cfg: voice_config.Config,
+    info: voice_os.PlatformInfo,
+    opts: DictateOptions,
+) -> (voice_core.Transcript, Vec<f32>) needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Net,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+    voice_net.HttpTransport,
+} fails { voice_core.VoiceError } {
+    execute_dictation_with_model(cfg, info, opts, .None)?
+}
+
+priv fn try_preload_moonshine(cfg: voice_config.Config) -> Option<voice_asr.MoonshineModel> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let p = voice_core.ascii_lower(cfg.asr_provider.trim())
+    if p != "moonshine" && p != "local" && p != "auto" {
+        return .None
+    }
+    let dir = voice_config.resolve_moonshine_dir(cfg)
+    if !voice_asr.inspect_model_dir(dir).is_ready() {
+        return .None
+    }
+    let t0 = std.perf.now_ns()
+    let loaded = voice_asr.MoonshineModel.load_dir(dir, cfg.quantize_q8) catch {
+        e => {
+            std.sys.Stdio.eprintln("[bloody_voice] warning: could not preload Moonshine from $dir ($e)")
+            return .None
+        }
+    }
+    let ms = (std.perf.now_ns() - t0) / 1000000u64
+    std.sys.Stdio.eprintln("[bloody_voice] Preloaded warm ASR model from $dir in ${ms}ms (q8=${cfg.quantize_q8})")
+    .Some(move loaded)
+}
+
+priv fn try_preload_slm(cfg: voice_config.Config) -> Option<voice_asr.SlmModel> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let p = voice_core.ascii_lower(cfg.cleaner_provider.trim())
+    if p != "slm" {
+        return .None
+    }
+    let dir = voice_config.resolve_slm_dir(cfg)
+    if !voice_asr.inspect_model_dir(dir).is_ready() {
+        return .None
+    }
+    let t0 = std.perf.now_ns()
+    let loaded = voice_asr.SlmModel.load_dir(dir, cfg.quantize_q8) catch {
+        e => {
+            std.sys.Stdio.eprintln("[bloody_voice] warning: could not preload local SLM from $dir ($e)")
+            return .None
+        }
+    }
+    let ms = (std.perf.now_ns() - t0) / 1000000u64
+    std.sys.Stdio.eprintln("[bloody_voice] Preloaded warm SLM cleaner from $dir in ${ms}ms (q8=${cfg.quantize_q8})")
+    .Some(move loaded)
+}
+
+/// Live daemon state serialized as compact JSON for the Floating Flow Bar UI (`trigger hud`).
+@derive(std.Json)
+pub struct DaemonHudSnapshot {
+    pub phase: str
+    pub mode: str
+    pub dictation_style: str = "record"
+    pub model: str
+    pub cleaner: str
+    pub offline: bool
+    pub cursor_ready: bool = false
+    pub cursor_backend: str = ""
+    pub warm_mic: bool
+    pub rms_level: u8
+    pub bars: Vec<u8>
+    pub elapsed_ms: u64
+    pub wpm: u64
+    pub sessions: u64
+    pub last_text: str
+}
+
+/// Transcribe and clean one audio buffer without writing history or injecting (shared by batch & realtime).
+priv fn transcribe_clean_chunk(
+    cfg: voice_config.Config,
+    info: voice_os.PlatformInfo,
+    samples_raw: [f32],
+    mode_override: str,
+    warm_moonshine: Option<voice_asr.MoonshineModel>,
+    warm_slm: Option<voice_asr.SlmModel>,
+    streaming_chunk: bool,
+    capitalize_start: bool,
+) -> (str, str, voice_core.DictationMode, str, u64) needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Net,
+    std.tasks.Tasks,
+    voice_net.HttpTransport,
+} fails { voice_core.VoiceError } {
+    if samples_raw.len() == 0u64 {
+        fail .EmptyAudio
+    }
+    let samples = voice_dsp.normalize_utterance(samples_raw)
+    let asr_name = cfg.asr_provider.clone()
+    let cleaner_name = cfg.cleaner_provider.clone()
+    let default_mode = voice_core.DictationMode.from_str(cfg.default_mode) ?? .Dictate
+    let prelim_mode = if !mode_override.is_empty() {
+        voice_core.DictationMode.from_str(mode_override) ?? default_mode
+    } else {
+        default_mode
+    }
+    let ctx = voice_os.probe_context(info, ".", prelim_mode == .Command)
+    let resolved_mode = if !mode_override.is_empty() {
+        prelim_mode
+    } else {
+        voice_core.resolve_mode_for_app(ctx.app_name, cfg.profile_entries(), default_mode)
+    }
+
+    let dict = cfg.dict_entries()
+    let vocab = voice_core.collect_vocab_hints(dict)
+    let audio_ms = (samples.len() * 1000u64) / voice_dsp.TARGET_SAMPLE_RATE.to_u64()
+    let asr_low = voice_core.ascii_lower(asr_name.trim())
+
+    let raw = if (asr_low == "moonshine" || asr_low == "local" || asr_low == "auto") && warm_moonshine is .Some(model) {
+        model.transcribe(samples) catch {
+            e => fail .ParseError { detail: "moonshine inference failed: $e" }
+        }
+    } else {
+        transcribe_with_provider(cfg, asr_name, cfg.asr_model, samples, vocab, cfg.language)?
+    }
+
+    let (date_str, _ts_str) = voice_config.current_date_and_timestamp()
+    let cleaner_low = voice_core.ascii_lower(cleaner_name.trim())
+    let cleaned = if streaming_chunk && (cleaner_low.is_empty() || cleaner_low == "tier0" || cleaner_low == "local") {
+        let pre = voice_core.apply_dictionary(raw.trim(), dict)
+        let tagged = if resolved_mode == .Code {
+            voice_core.tag_workspace_files(pre, ctx.workspace_files)
+        } else {
+            pre
+        }
+        let step = voice_core.tier0_clean_stream_chunk(tagged, capitalize_start)
+        voice_core.apply_dictionary(step, dict)
+    } else {
+        clean_text_end_to_end_with_slm(cfg, ctx, raw, resolved_mode, cleaner_name, date_str, warm_slm)?
+    }
+    (raw.trim(), cleaned.trim(), resolved_mode, ctx.app_name, audio_ms)
+}
+
+priv fn join_realtime_delta(existing: str, chunk: str) -> str {
+    let trimmed = chunk.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    if existing.is_empty() {
+        return trimmed
+    }
+    let first = trimmed.byte(0u64)
+    if first == ',' || first == '.' || first == '!' || first == '?' || first == ':' || first == ';' {
+        return trimmed
+    }
+    " $trimmed"
+}
+
+priv fn should_capitalize_next(existing: str) -> bool {
+    let t = existing.trim()
+    t.is_empty() || t.ends_with(".") || t.ends_with("!") || t.ends_with("?")
+}
+
+priv fn is_short_noise_artifact(cleaned: str, audio_samples: u64) -> bool {
+    let stripped = voice_core.strip_outer_punct(cleaned.trim())
+    if stripped.is_empty() {
+        return true
+    }
+    if audio_samples < 11200u64 && stripped.len() <= 1u64 {
+        return true
+    }
+    false
+}
+
+priv fn save_daemon_history(
+    cfg: voice_config.Config,
+    app_name: str,
+    mode: voice_core.DictationMode,
+    audio_ms: u64,
+    wpm: u64,
+    raw: str,
+    cleaned: str,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if !cfg.save_history || cleaned.is_empty() {
+        return
+    }
+    let (_d, ts_str) = voice_config.current_date_and_timestamp()
+    let words = voice_core.count_words(cleaned)
+    let hpath = voice_config.history_path()
+    let entry = voice_config.HistoryEntry {
+        timestamp: ts_str
+        app: app_name.clone()
+        mode: mode.as_str()
+        asr_provider: cfg.asr_provider.clone()
+        cleaner_provider: cfg.cleaner_provider.clone()
+        audio_ms
+        words
+        wpm
+        raw: raw.clone()
+        cleaned: cleaned.clone()
+    }
+    try {
+        voice_config.append_history_at(hpath, entry)?
+    } catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("[bloody_voice] warning: could not write history ($kind)")
+        std.Malformed { .. } => std.sys.Stdio.eprintln("[bloody_voice] warning: history file is not valid UTF-8")
+    }
+}
+
+priv fn finalize_captured_audio(
+    cfg: voice_config.Config,
+    info: voice_os.PlatformInfo,
+    samples_raw: [f32],
+    mode_override: str,
+    warm_moonshine: Option<voice_asr.MoonshineModel>,
+    warm_slm: Option<voice_asr.SlmModel>,
+    mut cursor: CursorCascade,
+) -> voice_core.Transcript needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Net,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+    voice_net.HttpTransport,
+    voice_ui.IbusBackend,
+    voice_ui.UinputBackend,
+    voice_ui.PortalBackend,
+} fails { voice_core.VoiceError } {
+    let (raw, cleaned, resolved_mode, app_name, audio_ms) = transcribe_clean_chunk(
+        cfg,
+        info,
+        samples_raw,
+        mode_override,
+        warm_moonshine,
+        warm_slm,
+        false,
+        true,
+    )?
+    let words = voice_core.count_words(cleaned)
+    let wpm = voice_core.compute_wpm(words, audio_ms)
+
+    if cfg.auto_inject && !cleaned.is_empty() {
+        let _ = cursor.commit_text(info, app_name, cleaned, cleaned)?
+    }
+
+    save_daemon_history(cfg, app_name, resolved_mode, audio_ms, wpm, raw, cleaned)
+
+    voice_core.Transcript {
+        raw
+        cleaned
+        language: cfg.language.clone()
+        audio_ms
+        wpm
+        asr_provider: cfg.asr_provider.clone()
+        cleaner_provider: cfg.cleaner_provider.clone()
+    }
+}
+
+priv fn active_asr_label(cfg: voice_config.Config, has_warm_ms: bool) -> str needs { std.sys.Env } {
+    if has_warm_ms {
+        let lbl = voice_config.model_dir_basename(voice_config.resolve_moonshine_dir(cfg))
+        if !lbl.is_empty() {
+            return lbl
+        }
+        return "moonshine"
+    }
+    cfg.asr_provider.clone()
+}
+
+priv fn active_cleaner_label(cfg: voice_config.Config, has_warm_slm: bool) -> str needs { std.sys.Env } {
+    if has_warm_slm {
+        let lbl = voice_config.model_dir_basename(voice_config.resolve_slm_dir(cfg))
+        if !lbl.is_empty() {
+            return lbl
+        }
+        return "slm"
+    }
+    cfg.cleaner_provider.clone()
+}
+
+/// Run the zero-wait persistent daemon with a warm PipeWire mic stream, warm Moonshine model,
+/// unified Native IBus + Pure-Blood `/dev/uinput` + Ephemeral Portal cursor cascade, and 50 Hz FFT voice spectrum.
+pub fn run_ipc_daemon(
+    initial_cfg: voice_config.Config,
+    info: voice_os.PlatformInfo,
+) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+    voice_net.HttpTransport,
+    voice_ui.IbusBackend,
+    voice_ui.UinputBackend,
+    voice_ui.PortalBackend,
+} {
+    let sock_path = info.ipc_socket_path.clone()
+    if (std.sys.Fs.exists(sock_path) ?? false) {
+        let _ = try std.sys.Fs.remove(sock_path)
+    }
+    let listener = std.sys.Unix.listen(sock_path, 16i32) catch {
+        e => {
+            std.sys.Stdio.eprintln("bloody_voice daemon: failed listening on $sock_path: $e")
+            return 1u8
+        }
+    }
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    defer {
+        std.sys.Net.close_quiet(move listener)
+        let _ = try std.sys.Fs.remove(sock_path)
+    }
+
+    let cfg = initial_cfg.clone()
+    let warm_model = try_preload_moonshine(cfg)
+    let warm_slm = try_preload_slm(cfg)
+    let loaded_asr_dir = voice_config.resolve_moonshine_dir(cfg)
+    let loaded_slm_dir = voice_config.resolve_slm_dir(cfg)
+    let loaded_q8 = cfg.quantize_q8
+    let warm_mic = voice_os.WarmMic.open(info, cfg.whisper_mode) catch {
+        e => {
+            std.sys.Stdio.eprintln("[bloody_voice] failed starting warm mic stream: $e")
+            return 1u8
+        }
+    }
+    defer warm_mic.close()
+
+    let cursor = CursorCascade.init(info)
+    defer cursor.close()
+    let warned_no_cursor = false
+
+    std.sys.Stdio.eprintln("[bloody_voice] Daemon ready on $sock_path")
+    std.sys.Stdio.eprintln("[bloody_voice] Platform: ${voice_os.format_platform_summary(info)} | cursor=${cursor.backend_name(info)}")
+    std.sys.Stdio.eprintln("[bloody_voice] Warm mic settled in ${warm_mic.settle_ms}ms — 0ms instant trigger active!")
+    std.sys.Stdio.eprintln("[bloody_voice] Mode: ${cfg.dictation_style} | Bind shortcut: bloody-voice trigger toggle")
+
+    let vad_cfg = if cfg.whisper_mode {
+        voice_dsp.VadConfig.whisper_mode()
+    } else if cfg.think_mode {
+        voice_dsp.VadConfig.think_mode()
+    } else {
+        voice_dsp.VadConfig.default()
+    }
+    let vad = voice_dsp.Vad.new(vad_cfg)
+
+    let recording = false
+    let speech_seen = false
+    let voiced_frames = 0u32
+    let chunk_peak_rms = 0.0f32
+    let rt_silence_frames = 0u32
+    let rt_full_text = ""
+    let rt_total_ms = 0u64
+    let active_mode_override = ""
+    let captured: Vec<f32> = []
+    let rec_timer = std.time.Timer.start()
+    let preedit_timer = std.time.Timer.start()
+    let bars = Vec.filled<u8>(7u64, 0u8)
+    let live_rms_level = 0u8
+    let last_text = ""
+    let last_wpm = 0u64
+    let sessions = 0u64
+    let phase = "idle"
+    let done_timer = std.time.Timer.start()
+
+    while true {
+        // 0. Non-blockingly pump IBus engine callbacks, advance Portal auth, and auto-close idle ephemeral Portal.
+        cursor.tick(info, recording)
+
+        // 1. Pump one 20ms frame from the warm mic stream (keeps hardware awake + computes live 7-band voice spectrum).
+        if warm_mic.pump_frame(20000000u64) is .Some(frame) {
+            let nf = vad.noise_floor()
+            live_rms_level = voice_dsp.voice_level_0_100(warm_mic.last_rms, nf)
+            if recording {
+                bars = voice_dsp.voice_spectrum_7(frame, nf)
+            } else {
+                bars = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+            }
+
+            if recording {
+                let is_realtime = voice_core.ascii_lower(cfg.dictation_style.trim()) == "realtime"
+                let ev = vad.process_frame(frame)
+                if is_realtime {
+                    // Realtime Wispr-Flow-style streaming dictation with live IBus underlined pre-edit + atomic commits!
+                    match ev {
+                        .SpeechStart | .Speaking => {
+                            if voiced_frames == 0u32 {
+                                captured.clear()
+                                chunk_peak_rms = warm_mic.last_rms
+                                preedit_timer = std.time.Timer.start()
+                                let pre = warm_mic.snapshot_pre_roll()
+                                for s in pre { captured.push(s) }
+                            } else {
+                                if warm_mic.last_rms > chunk_peak_rms {
+                                    chunk_peak_rms = warm_mic.last_rms
+                                }
+                                for s in frame { captured.push(s) }
+                            }
+                            speech_seen = true
+                            voiced_frames += 1u32
+                            rt_silence_frames = 0u32
+                        }
+                        .SpeechEnd | .Silence => {
+                            if voiced_frames > 0u32 {
+                                for s in frame { captured.push(s) }
+                                rt_silence_frames += 1u32
+                            }
+                        }
+                    }
+
+                    // Live underlined pre-edit right inside the cursor while speaking (when Native IBus is active!).
+                    if cursor.supports_preedit() && voiced_frames >= 18u32 && chunk_peak_rms >= 0.015f32 && rt_silence_frames < 12u32 && captured.len() >= 9600u64 && captured.len() <= 48000u64 && preedit_timer.elapsed_ms() >= 650u64 {
+                        preedit_timer = std.time.Timer.start()
+                        if warm_model is .Some(model) {
+                            let norm_draft = voice_dsp.normalize_utterance(captured)
+                            if (try model.transcribe(norm_draft)).ok() is .Some(raw_draft) {
+                                let clean_draft = voice_core.tier0_clean_stream_chunk(raw_draft, should_capitalize_next(rt_full_text))
+                                if !is_short_noise_artifact(clean_draft, captured.len()) {
+                                    let delta_draft = join_realtime_delta(rt_full_text, clean_draft)
+                                    if !delta_draft.is_empty() {
+                                        cursor.set_preedit(delta_draft)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Commit natural phrases live (~480ms pause, or brief inter-word dip after 2.6s, or 4.5s cap).
+                    let ready_pause = rt_silence_frames >= 24u32
+                    let ready_valley = captured.len() >= 41600u64 && rt_silence_frames >= 3u32
+                    let ready_cap = captured.len() >= 72000u64
+                    if voiced_frames >= 12u32 && chunk_peak_rms >= 0.014f32 && (ready_pause || ready_valley || ready_cap) {
+                        let t0 = std.perf.now_ns()
+                        let cap_start = should_capitalize_next(rt_full_text)
+                        try {
+                            let (_raw, cleaned, _rmode, app_name, chunk_ms) = transcribe_clean_chunk(
+                                cfg,
+                                info,
+                                captured,
+                                active_mode_override,
+                                warm_model,
+                                warm_slm,
+                                true,
+                                cap_start,
+                            )?
+                            if !is_short_noise_artifact(cleaned, captured.len()) {
+                                let delta = join_realtime_delta(rt_full_text, cleaned)
+                                if !delta.is_empty() {
+                                    rt_full_text.push(delta)
+                                    rt_total_ms += chunk_ms
+                                    last_text = rt_full_text.clone()
+                                    if cfg.auto_inject {
+                                        let outcome = cursor.commit_text(info, app_name, delta, rt_full_text)?
+                                        if outcome == .CopiedToClipboardOnly && !warned_no_cursor {
+                                            warned_no_cursor = true
+                                            voice_os.notify_desktop(info, "Bloody Voice — Enable Cursor Typing", "Copied to clipboard. Click ∨ -> Enable Live Cursor Typing for direct typing.")
+                                        }
+                                    }
+                                    let inf_ms = (std.perf.now_ns() - t0) / 1000000u64
+                                    std.sys.Stdio.eprintln("[bloody_voice][realtime ${inf_ms}ms via=${cursor.backend_name(info)}] +$delta")
+                                } else {
+                                    cursor.set_preedit("")
+                                }
+                            } else {
+                                cursor.set_preedit("")
+                            }
+                        } catch {
+                            e => {
+                                cursor.set_preedit("")
+                                std.sys.Stdio.eprintln("[bloody_voice][realtime] chunk error: $e")
+                            }
+                        }
+                        captured.clear()
+                        voiced_frames = 0u32
+                        chunk_peak_rms = 0.0f32
+                        rt_silence_frames = 0u32
+                        rec_timer = std.time.Timer.start()
+                        preedit_timer = std.time.Timer.start()
+                    } else if voiced_frames > 0u32 && voiced_frames < 12u32 && rt_silence_frames >= 24u32 {
+                        cursor.set_preedit("")
+                        captured.clear()
+                        voiced_frames = 0u32
+                        chunk_peak_rms = 0.0f32
+                        rt_silence_frames = 0u32
+                    }
+
+                    // Idle silence timeout (15s without speech) ends realtime stream cleanly.
+                    if recording && ((!speech_seen && rec_timer.elapsed_ms() >= 15000u64) || (speech_seen && voiced_frames == 0u32 && rec_timer.elapsed_ms() >= 15000u64)) {
+                        recording = false
+                        cursor.on_dictation_end()
+                        if !rt_full_text.is_empty() {
+                            let words = voice_core.count_words(rt_full_text)
+                            let wpm = voice_core.compute_wpm(words, rt_total_ms)
+                            last_text = rt_full_text.clone()
+                            last_wpm = wpm
+                            sessions += 1u64
+                            phase = "done"
+                            done_timer = std.time.Timer.start()
+                            let dmode = voice_core.DictationMode.from_str(cfg.default_mode) ?? .Dictate
+                            save_daemon_history(cfg, "", dmode, rt_total_ms, wpm, rt_full_text, rt_full_text)
+                        } else {
+                            phase = "idle"
+                        }
+                        captured.clear()
+                        rt_full_text = ""
+                        rt_total_ms = 0u64
+                        speech_seen = false
+                        voiced_frames = 0u32
+                        chunk_peak_rms = 0.0f32
+                        rt_silence_frames = 0u32
+                        vad.reset()
+                    }
+                } else {
+                    // Record & Text batch utterance mode.
+                    match ev {
+                        .SpeechStart => {
+                            if !speech_seen {
+                                speech_seen = true
+                                captured.clear()
+                                let pre = warm_mic.snapshot_pre_roll()
+                                for s in pre { captured.push(s) }
+                            } else {
+                                for s in frame { captured.push(s) }
+                            }
+                            voiced_frames += 1u32
+                        }
+                        .Speaking => {
+                            voiced_frames += 1u32
+                            for s in frame { captured.push(s) }
+                        }
+                        .SpeechEnd => {
+                            for s in frame { captured.push(s) }
+                            if speech_seen && voiced_frames >= 5u32 {
+                                recording = false
+                                phase = "transcribing"
+                                let t0 = std.perf.now_ns()
+                                try {
+                                    let tr = finalize_captured_audio(cfg, info, captured, active_mode_override, warm_model, warm_slm, mut cursor)?
+                                    let inf_ms = (std.perf.now_ns() - t0) / 1000000u64
+                                    last_text = tr.cleaned.clone()
+                                    last_wpm = tr.wpm
+                                    sessions += 1u64
+                                    phase = "done"
+                                    done_timer = std.time.Timer.start()
+                                    std.sys.Stdio.eprintln("[bloody_voice] (${tr.wpm} WPM, ${tr.audio_ms}ms audio, ${inf_ms}ms infer, via=${cursor.backend_name(info)}) -> ${tr.cleaned}")
+                                    voice_os.notify_desktop(info, "Bloody Voice (${tr.wpm} WPM)", tr.cleaned)
+                                } catch {
+                                    e => {
+                                        phase = "idle"
+                                        std.sys.Stdio.eprintln("[bloody_voice] dictation error: $e")
+                                        voice_os.notify_desktop(info, "Bloody Voice", "Error: $e")
+                                    }
+                                }
+                                cursor.on_dictation_end()
+                                captured.clear()
+                                speech_seen = false
+                                voiced_frames = 0u32
+                                vad.reset()
+                            }
+                        }
+                        .Silence => {
+                            for s in frame { captured.push(s) }
+                        }
+                    }
+
+                    // Idle timeout (10s waiting for speech) or max recording cap.
+                    if recording && ((!speech_seen && rec_timer.elapsed_ms() >= 10000u64) || rec_timer.elapsed_ms() >= cfg.max_duration_ms) {
+                        recording = false
+                        if captured.len() >= 3200u64 && voiced_frames >= 5u32 {
+                            phase = "transcribing"
+                            try {
+                                let tr = finalize_captured_audio(cfg, info, captured, active_mode_override, warm_model, warm_slm, mut cursor)?
+                                last_text = tr.cleaned.clone()
+                                last_wpm = tr.wpm
+                                sessions += 1u64
+                                phase = "done"
+                                done_timer = std.time.Timer.start()
+                                std.sys.Stdio.eprintln("[bloody_voice] (${tr.wpm} WPM, ${tr.audio_ms}ms) -> ${tr.cleaned}")
+                                voice_os.notify_desktop(info, "Bloody Voice (${tr.wpm} WPM)", tr.cleaned)
+                            } catch {
+                                e => {
+                                    phase = "idle"
+                                    std.sys.Stdio.eprintln("[bloody_voice] dictation error: $e")
+                                }
+                            }
+                        } else {
+                            phase = "idle"
+                            voice_os.notify_desktop(info, "Bloody Voice", "No speech detected.")
+                        }
+                        cursor.on_dictation_end()
+                        captured.clear()
+                        speech_seen = false
+                        voiced_frames = 0u32
+                        vad.reset()
+                    }
+                }
+            } else {
+                // Keep VAD ambient noise floor calibrated continuously while idle!
+                let _ = vad.process_frame(frame)
+                if phase == "done" && done_timer.elapsed_ms() >= 2000u64 {
+                    phase = "idle"
+                }
+            }
+        } else if warm_mic.eof {
+            std.sys.Stdio.eprintln("[bloody_voice] audio stream EOF; exiting daemon cleanly.")
+            break
+        }
+
+        // 2. Non-blockingly handle any waiting IPC triggers (0 ms response!).
+        if voice_os.try_accept_ipc(listener) is .Some(client) {
+            let cmd_opt = voice_os.recv_ipc_command(client)
+            match cmd_opt {
+                .Some(.Status) => {
+                    let lbl = active_asr_label(cfg, warm_model.is_some())
+                    let cln = active_cleaner_label(cfg, warm_slm.is_some())
+                    let cur = cursor.backend_name(info)
+                    voice_os.reply_ipc(client, "ok phase=$phase style=${cfg.dictation_style} cursor=$cur warm_mic=true sessions=$sessions asr=$lbl cleaner=$cln")
+                    std.sys.Net.close_quiet(move client)
+                }
+                .Some(.HudState) => {
+                    let has_ms = warm_model.is_some()
+                    let is_off = has_ms && (voice_core.ascii_lower(cfg.cleaner_provider) == "tier0" || voice_core.ascii_lower(cfg.cleaner_provider) == "slm" || voice_core.ascii_lower(cfg.cleaner_provider) == "local")
+                    let snap = DaemonHudSnapshot {
+                        phase: phase.clone()
+                        mode: if !active_mode_override.is_empty() { active_mode_override.clone() } else { cfg.default_mode.clone() }
+                        dictation_style: cfg.dictation_style.clone()
+                        model: active_asr_label(cfg, has_ms)
+                        cleaner: active_cleaner_label(cfg, warm_slm.is_some())
+                        offline: is_off
+                        cursor_ready: cursor.is_ready(info)
+                        cursor_backend: cursor.backend_name(info)
+                        warm_mic: true
+                        rms_level: live_rms_level
+                        bars: bars.clone()
+                        elapsed_ms: if recording { rec_timer.elapsed_ms() } else { 0u64 }
+                        wpm: last_wpm
+                        sessions
+                        last_text: last_text.clone()
+                    }
+                    voice_os.reply_ipc(client, std.json.encode<DaemonHudSnapshot>(snap))
+                    std.sys.Net.close_quiet(move client)
+                }
+                .Some(.AuthPortal) => {
+                    warned_no_cursor = false
+                    let reply = cursor.request_portal_auth(info)
+                    voice_os.reply_ipc(client, reply)
+                    std.sys.Net.close_quiet(move client)
+                }
+                .Some(.Quit) => {
+                    voice_os.reply_ipc(client, "bye")
+                    std.sys.Net.close_quiet(move client)
+                    break
+                }
+                .Some(.Cancel) => {
+                    recording = false
+                    cursor.on_dictation_end()
+                    speech_seen = false
+                    voiced_frames = 0u32
+                    chunk_peak_rms = 0.0f32
+                    rt_silence_frames = 0u32
+                    rt_full_text = ""
+                    rt_total_ms = 0u64
+                    captured.clear()
+                    vad.reset()
+                    phase = "idle"
+                    voice_os.reply_ipc(client, "cancelled")
+                    std.sys.Net.close_quiet(move client)
+                }
+                .Some(.Replay) => {
+                    if last_text.is_empty() {
+                        voice_os.reply_ipc(client, "empty")
+                    } else {
+                        cursor.on_dictation_start(info)
+                        let res = try {
+                            let _ = cursor.commit_text(info, "", last_text, last_text)?
+                            "replayed"
+                        } catch {
+                            e => "error: $e"
+                        }
+                        cursor.on_dictation_end()
+                        voice_os.reply_ipc(client, res)
+                    }
+                    std.sys.Net.close_quiet(move client)
+                }
+                .Some(.Reload) => {
+                    let path = voice_config.config_path()
+                    let reloaded = try { voice_config.load_config_at(path)? } catch {
+                        std.sys.IoError { .. } => cfg.clone()
+                        std.Malformed { .. } => cfg.clone()
+                        std.json.Bad { .. } => cfg.clone()
+                    }
+                    let next_asr_dir = voice_config.resolve_moonshine_dir(reloaded)
+                    let next_slm_dir = voice_config.resolve_slm_dir(reloaded)
+                    let asr_changed = next_asr_dir != loaded_asr_dir || reloaded.asr_provider != cfg.asr_provider || reloaded.quantize_q8 != loaded_q8
+                    let slm_changed = next_slm_dir != loaded_slm_dir || reloaded.cleaner_provider != cfg.cleaner_provider || reloaded.quantize_q8 != loaded_q8
+                    cfg = move reloaded
+                    if asr_changed {
+                        warm_model = try_preload_moonshine(cfg)
+                        loaded_asr_dir = move next_asr_dir
+                    }
+                    if slm_changed {
+                        warm_slm = try_preload_slm(cfg)
+                        loaded_slm_dir = move next_slm_dir
+                    }
+                    loaded_q8 = cfg.quantize_q8
+                    let lbl = active_asr_label(cfg, warm_model.is_some())
+                    let cln = active_cleaner_label(cfg, warm_slm.is_some())
+                    voice_os.reply_ipc(client, "reloaded style=${cfg.dictation_style} cursor=${cursor.backend_name(info)} asr=$lbl cleaner=$cln")
+                    std.sys.Net.close_quiet(move client)
+                }
+                .Some(.Toggle) | .Some(.Start) | .Some(.Stop) | .Some(.Command) => {
+                    if recording && (cmd_opt == .Some(.Toggle) || cmd_opt == .Some(.Stop)) {
+                        recording = false
+                        let is_realtime = voice_core.ascii_lower(cfg.dictation_style.trim()) == "realtime"
+                        let reply_msg = if is_realtime {
+                            // Flush any final spoken phrase before ending realtime cursor stream.
+                            if voiced_frames >= 12u32 && chunk_peak_rms >= 0.014f32 && captured.len() >= 4800u64 {
+                                phase = "transcribing"
+                                let cap_start = should_capitalize_next(rt_full_text)
+                                try {
+                                    let (_raw, cleaned, _rmode, app_name, chunk_ms) = transcribe_clean_chunk(
+                                        cfg,
+                                        info,
+                                        captured,
+                                        active_mode_override,
+                                        warm_model,
+                                        warm_slm,
+                                        true,
+                                        cap_start,
+                                    )?
+                                    if !is_short_noise_artifact(cleaned, captured.len()) {
+                                        let delta = join_realtime_delta(rt_full_text, cleaned)
+                                        if !delta.is_empty() {
+                                            rt_full_text.push(delta)
+                                            rt_total_ms += chunk_ms
+                                            if cfg.auto_inject {
+                                                let _ = cursor.commit_text(info, app_name, delta, rt_full_text)?
+                                            }
+                                        }
+                                    }
+                                } catch {
+                                    e => std.sys.Stdio.eprintln("[bloody_voice][realtime] final flush error: $e")
+                                }
+                            }
+                            cursor.on_dictation_end()
+                            if !rt_full_text.is_empty() {
+                                let words = voice_core.count_words(rt_full_text)
+                                let wpm = voice_core.compute_wpm(words, rt_total_ms)
+                                last_text = rt_full_text.clone()
+                                last_wpm = wpm
+                                sessions += 1u64
+                                phase = "done"
+                                done_timer = std.time.Timer.start()
+                                let dmode = voice_core.DictationMode.from_str(cfg.default_mode) ?? .Dictate
+                                save_daemon_history(cfg, "", dmode, rt_total_ms, wpm, rt_full_text, rt_full_text)
+                                std.sys.Stdio.eprintln("[bloody_voice][realtime] done ($wpm WPM) -> $rt_full_text")
+                                rt_full_text.clone()
+                            } else {
+                                phase = "idle"
+                                "stopped"
+                            }
+                        } else if captured.len() >= 3200u64 {
+                            phase = "transcribing"
+                            let t0 = std.perf.now_ns()
+                            let out_s = try {
+                                let tr = finalize_captured_audio(cfg, info, captured, active_mode_override, warm_model, warm_slm, mut cursor)?
+                                let inf_ms = (std.perf.now_ns() - t0) / 1000000u64
+                                last_text = tr.cleaned.clone()
+                                last_wpm = tr.wpm
+                                sessions += 1u64
+                                phase = "done"
+                                done_timer = std.time.Timer.start()
+                                std.sys.Stdio.eprintln("[bloody_voice] (${tr.wpm} WPM, ${tr.audio_ms}ms, ${inf_ms}ms infer, via=${cursor.backend_name(info)}) -> ${tr.cleaned}")
+                                voice_os.notify_desktop(info, "Bloody Voice (${tr.wpm} WPM)", tr.cleaned)
+                                tr.cleaned
+                            } catch {
+                                e => {
+                                    phase = "idle"
+                                    "error: $e"
+                                }
+                            }
+                            cursor.on_dictation_end()
+                            out_s
+                        } else {
+                            cursor.on_dictation_end()
+                            phase = "idle"
+                            "empty"
+                        }
+                        captured.clear()
+                        rt_full_text = ""
+                        rt_total_ms = 0u64
+                        speech_seen = false
+                        voiced_frames = 0u32
+                        chunk_peak_rms = 0.0f32
+                        rt_silence_frames = 0u32
+                        vad.reset()
+                        voice_os.reply_ipc(client, reply_msg)
+                        std.sys.Net.close_quiet(move client)
+                    } else if !recording && cmd_opt != .Some(.Stop) {
+                        // 0 ms instant start — warm mic + native IBus/uinput/ephemeral Portal activation!
+                        cursor.on_dictation_start(info)
+                        recording = true
+                        speech_seen = false
+                        voiced_frames = 0u32
+                        chunk_peak_rms = 0.0f32
+                        rt_silence_frames = 0u32
+                        rt_full_text = ""
+                        rt_total_ms = 0u64
+                        active_mode_override = if cmd_opt == .Some(.Command) { "command" } else { "" }
+                        captured.clear()
+                        let pre = warm_mic.snapshot_pre_roll()
+                        for s in pre {
+                            captured.push(s)
+                        }
+                        vad.reset()
+                        rec_timer = std.time.Timer.start()
+                        preedit_timer = std.time.Timer.start()
+                        phase = "listening"
+                        voice_os.reply_ipc(client, "listening")
+                        std.sys.Net.close_quiet(move client)
+                    } else {
+                        voice_os.reply_ipc(client, phase)
+                        std.sys.Net.close_quiet(move client)
+                    }
+                }
+                _ => {
+                    voice_os.reply_ipc(client, "ignored")
+                    std.sys.Net.close_quiet(move client)
+                }
+            }
+        }
+    }
+    0u8
+}
+
+/// Run the live pure-Blood Linux `evdev` Push-to-Talk + Double-Tap Hands-Free daemon loop!
+pub fn run_evdev_daemon(
+    config: voice_config.Config,
+    info: voice_os.PlatformInfo,
+    device_override: str,
+) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Net,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+    voice_net.HttpTransport,
+} {
+    let dev_path = if !device_override.trim().is_empty() {
+        device_override.trim()
+    } else {
+        let found = voice_os.discover_keyboard_evdevs()
+        if found.len() == 0u64 {
+            std.sys.Stdio.eprintln("bloody_voice evdev: no keyboard devices found under /dev/input/by-path/*-event-kbd (pass --evdev /dev/input/eventX)")
+            return 1u8
+        }
+        found[0].clone()
+    }
+
+    let fd = voice_os.open_evdev_nonblock(dev_path) catch {
+        e => {
+            std.sys.Stdio.eprintln("bloody_voice evdev: $e")
+            return 1u8
+        }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let default_mode = voice_core.DictationMode.from_str(config.default_mode) ?? .Dictate
+    let machine = voice_core.FlowMachine.new(config.flow_config(), default_mode)
+    let rx_buf = std.bytes.Bytes.with_capacity(512u64)
+    let hud = FlowHud.new(12u64)
+    let timer = std.time.Timer.start()
+    let ptt_name = voice_os.key_code_to_name(config.hotkey_code)
+    let is_offline = voice_core.ascii_lower(config.asr_provider) == "moonshine" && (voice_core.ascii_lower(config.cleaner_provider) == "tier0" || voice_core.ascii_lower(config.cleaner_provider) == "slm")
+
+    let warm_model = try_preload_moonshine(config)
+    std.sys.Stdio.eprintln("[bloody_voice] Live evdev PTT active on $dev_path (hold $ptt_name to speak, double-tap for Hands-Free, Esc to cancel)")
+
+    while true {
+        let now_ms = timer.elapsed_ms()
+        let events = voice_os.poll_evdev_hotkeys(fd, mut rx_buf, config.hotkey_code)
+        for ev in events {
+            let act = machine.on_event(ev, now_ms)
+            match act {
+                .StartRecording { mode, hands_free } => {
+                    let badge = if hands_free { "HANDS-FREE" } else { "REC" }
+                    draw_flow_bar_stderr(hud.format_line(badge, mode, is_offline, 0u64, ""))
+                    let opts = DictateOptions {
+                        mode_override: mode.as_str()
+                        whisper_mode: config.whisper_mode
+                        think_mode: config.think_mode
+                        max_duration_ms: config.max_duration_ms
+                        ..DictateOptions {}
+                    }
+                    let _ = try {
+                        let (tr, _audio) = execute_dictation_with_model(config, info, opts, warm_model)?
+                        clear_flow_bar_stderr()
+                        std.sys.Stdio.eprintln("[bloody_voice] (${tr.wpm} WPM) -> ${tr.cleaned}")
+                        true
+                    } catch {
+                        e => {
+                            clear_flow_bar_stderr()
+                            std.sys.Stdio.eprintln("[bloody_voice] error: $e")
+                            false
+                        }
+                    }
+                    let _ = machine.on_event(.Cancel, timer.elapsed_ms())
+                }
+                .CancelRecording => {
+                    clear_flow_bar_stderr()
+                }
+                _ => {}
+            }
+        }
+        std.time.sleep(std.time.millis(12i64))
+    }
+    0u8
+}

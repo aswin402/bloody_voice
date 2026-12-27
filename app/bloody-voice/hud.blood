@@ -1,0 +1,89 @@
+namespace bloody_voice
+
+/// Pure-Blood inline ANSI "Flow Bar" HUD state (zero Electron, ~0 KB overhead).
+pub struct FlowHud {
+    priv bars: Vec<u8>
+    priv width: u64
+}
+
+pub fn FlowHud.new(width: u64) -> FlowHud {
+    let w = if width == 0u64 { 12u64 } else { width }
+    FlowHud {
+        bars: Vec.filled<u8>(w, 0u8)
+        width: w
+    }
+}
+
+/// Push a new frame RMS level into the scrolling waveform meter (maps -56 dBFS..-6 dBFS -> 0..7).
+pub fn FlowHud.push_rms(mut h: FlowHud, rms: f32) {
+    let db = voice_dsp.rms_to_dbfs(rms)
+    let norm = std.f32.clamp((db + 56.0f32) / 50.0f32, 0.0f32, 1.0f32)
+    let level = std.f32.round(norm * 7.0f32).to_u8()
+    for i in 0..(h.width - 1u64) {
+        h.bars[i] = h.bars[i + 1u64]
+    }
+    h.bars[h.width - 1u64] = level
+}
+
+priv fn level_glyph(lvl: u8) -> str {
+    if lvl == 0u8 { return "\u{2581}" }
+    if lvl == 1u8 { return "\u{2582}" }
+    if lvl == 2u8 { return "\u{2583}" }
+    if lvl == 3u8 { return "\u{2584}" }
+    if lvl == 4u8 { return "\u{2585}" }
+    if lvl == 5u8 { return "\u{2586}" }
+    if lvl == 6u8 { return "\u{2587}" }
+    "\u{2588}"
+}
+
+/// Render the current scrolling waveform bar as compact Unicode sparkline blocks.
+pub fn FlowHud.waveform_str(h: FlowHud) -> str {
+    let out = std.bytes.Bytes.with_capacity(h.width * 3u64)
+    for lvl in h.bars {
+        out.push_str(level_glyph(lvl))
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+/// Format a single-line Flow Bar status pill showing state, waveform, mode, privacy badge, and draft text.
+pub fn FlowHud.format_line(
+    h: FlowHud,
+    state_label: str,
+    mode: voice_core.DictationMode,
+    is_offline: bool,
+    elapsed_ms: u64,
+    draft_preview: str,
+) -> str {
+    let priv_badge = if is_offline { "OFFLINE" } else { "CLOUD" }
+    let secs = elapsed_ms / 1000u64
+    let tenths = (elapsed_ms % 1000u64) / 100u64
+    let wave = h.waveform_str()
+    let base = "[bloody_voice] $state_label |$wave| ${mode.as_str()} | $priv_badge | ${secs}.${tenths}s"
+    if draft_preview.is_empty() {
+        return base
+    }
+    let preview = if draft_preview.len() > 48u64 {
+        let cut = draft_preview.floor_char_boundary(45u64)
+        let b: [u8] = draft_preview
+        let sb = std.bytes.Bytes.with_capacity(cut + 3u64)
+        sb.push_bytes(b[0..cut])
+        sb.push_str("...")
+        std.bytes.Bytes.into_str(move sb) ?? draft_preview.clone()
+    } else {
+        draft_preview.clone()
+    }
+    "$base  \"$preview\""
+}
+
+/// Draw the Flow Bar inline on stderr using ANSI CR + clear-line (non-intrusive when `--stdout` is piped).
+pub fn draw_flow_bar_stderr(line: str) needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.with_capacity(line.len() + 8u64)
+    out.push_str("\r\x1b[2K")
+    out.push_str(line)
+    let _ = try std.sys.Stdio.write_err_bytes(out.view_of())
+}
+
+/// Clear the inline Flow Bar line cleanly when dictation finishes.
+pub fn clear_flow_bar_stderr() needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_err_bytes(std.bytes.of_str("\r\x1b[2K"))
+}

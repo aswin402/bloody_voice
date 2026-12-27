@@ -1,0 +1,388 @@
+namespace bloody_voice
+
+priv fn load_saved_portal_token() -> str needs { std.sys.Env, std.sys.Fs } {
+    let p = voice_config.portal_token_path()
+    if !(std.sys.Fs.exists(p) ?? false) {
+        return ""
+    }
+    if (try std.sys.Fs.read_text(p)).ok() is .Some(raw) {
+        return raw.trim()
+    }
+    ""
+}
+
+priv fn save_portal_token(tok: str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if tok.trim().is_empty() {
+        return
+    }
+    let p = voice_config.portal_token_path()
+    if (try std.path.parent(p)).ok() is .Some(parent) {
+        if !parent.is_empty() && !(std.sys.Fs.exists(parent) ?? false) {
+            let _ = try std.sys.Fs.make_dir_all(parent)
+        }
+    }
+    try {
+        std.sys.write_text(p, "${tok.trim()}\n")?
+    } catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("[bloody_voice] warning: could not save portal_token ($kind)")
+    }
+}
+
+/// Pure-Blood multi-tier cursor injection cascade:
+///   1. Native Linux IBus Engine (zero popup, zero top-bar icon, zero sudo, live underlined pre-edit + atomic UTF-8!)
+///   2. Pure-Blood `/dev/uinput` Virtual Keyboard (zero daemon, zero popup, hybrid paste+restore for long/Unicode text)
+///   3. Ephemeral GNOME `RemoteDesktop` Portal (auto-closes after 8s idle so orange top-bar icon vanishes!)
+///   4. OS tools (`wtype` / `ydotool` / `xdotool` / macOS `osascript` / Windows `SendKeys`)
+///   5. Clean clipboard fallback (`wl-copy` / `xclip`)
+pub linear struct CursorCascade {
+    pub ibus: voice_ui.IbusEngine
+    pub ibus_active: bool
+    pub uinput: voice_ui.UinputKeyboard
+    pub portal: voice_ui.PortalTyper
+    pub portal_active: bool
+    pub portal_ready: bool
+    pub portal_logged: bool
+    pub has_portal_token: bool
+    pub portal_idle_timer: std.time.Timer
+}
+
+pub fn CursorCascade.init(info: voice_os.PlatformInfo) -> CursorCascade needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+    voice_ui.IbusBackend,
+    voice_ui.UinputBackend,
+} {
+    let ibus = if info.os == .Linux {
+        if voice_os.discover_ibus_address() is .Some(addr) {
+            let eng = voice_ui.IbusEngine.connect(addr)
+            if eng.is_connected() {
+                std.sys.Stdio.eprintln("[bloody_voice] Native IBus Engine registered (zero popup, zero top-bar icon, live pre-edit enabled!)")
+            }
+            move eng
+        } else {
+            voice_ui.IbusEngine.inactive()
+        }
+    } else {
+        voice_ui.IbusEngine.inactive()
+    }
+
+    let uinput = voice_ui.UinputKeyboard.try_open()
+    if uinput.is_ready() {
+        std.sys.Stdio.eprintln("[bloody_voice] Pure-Blood `/dev/uinput` virtual keyboard ready (universal Wayland/X11/TTY)")
+    }
+
+    let has_tok = info.session == .Wayland && !load_saved_portal_token().is_empty()
+    if !ibus.is_connected() && !uinput.is_ready() && has_tok {
+        std.sys.Stdio.eprintln("[bloody_voice] Ephemeral GNOME Portal ready (opens only while dictating, auto-closes when idle)")
+    }
+
+    CursorCascade {
+        ibus
+        ibus_active: false
+        uinput
+        portal: voice_ui.PortalTyper.inactive()
+        portal_active: false
+        portal_ready: false
+        portal_logged: false
+        has_portal_token: has_tok
+        portal_idle_timer: std.time.Timer.start()
+    }
+}
+
+/// Short human-readable identifier of the currently active/ready cursor backend.
+pub fn CursorCascade.backend_name(c: CursorCascade, info: voice_os.PlatformInfo) -> str {
+    if c.ibus_active { return "ibus" }
+    if c.uinput.is_ready() { return "uinput" }
+    if c.portal_ready { return "portal" }
+    if c.ibus.is_connected() { return "ibus" }
+    if c.has_portal_token { return "portal" }
+    if !info.inject_tool.is_empty() { return info.inject_tool.clone() }
+    "clipboard"
+}
+
+/// True when direct live cursor typing is ready without manual Ctrl+V.
+pub fn CursorCascade.is_ready(c: CursorCascade, info: voice_os.PlatformInfo) -> bool {
+    if c.ibus.is_connected() || c.uinput.is_ready() || c.portal_ready || c.has_portal_token {
+        return true
+    }
+    if info.session == .Wayland {
+        return info.inject_tool == "wtype" || info.inject_tool == "ydotool"
+    }
+    !info.inject_tool.is_empty()
+}
+
+/// True when live underlined pre-edit streaming right at the cursor is active (IBus Engine with focused IME field).
+pub fn CursorCascade.supports_preedit(c: CursorCascade) -> bool needs { voice_ui.IbusBackend } {
+    c.ibus_active && c.ibus.is_focused()
+}
+
+/// Prepare cursor injection at the instant recording starts (0–15 ms).
+/// Dynamically detects whether the focused app accepts Native IBus (Firefox/GTK/Terminal -> zero top-bar icon!)
+/// or is a non-IME Wayland app like Obsidian/Electron/VS Code (automatically routes to uinput or Ephemeral Portal!).
+pub fn CursorCascade.on_dictation_start(mut c: CursorCascade, info: voice_os.PlatformInfo) needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    voice_ui.IbusBackend,
+    voice_ui.PortalBackend,
+} {
+    if c.ibus.is_connected() {
+        let activated = c.ibus.activate()
+        if activated && c.ibus.is_focused() {
+            c.ibus_active = true
+            return
+        }
+        // Focused app (e.g., Obsidian/Electron/VS Code) does not activate Wayland text-input-v3 IBus focus.
+        // Restore user keyboard immediately and route through uinput / Ephemeral Portal!
+        c.ibus.deactivate()
+        c.ibus_active = false
+    }
+    if c.uinput.is_ready() {
+        return
+    }
+    // Ephemeral GNOME Portal: silently restore session ONLY while dictating using saved restore_token!
+    if info.session == .Wayland && !c.portal_ready && !c.portal_active && c.has_portal_token {
+        let tok = load_saved_portal_token()
+        if !tok.is_empty() {
+            c.portal_active = c.portal.authorize(tok)
+            c.portal_logged = false
+            c.portal_idle_timer = std.time.Timer.start()
+        }
+    }
+}
+
+/// Update live underlined pre-edit draft text right at the cursor (IBus Engine).
+pub fn CursorCascade.set_preedit(c: CursorCascade, draft: str) needs { voice_ui.IbusBackend } {
+    if c.ibus_active {
+        let _ = c.ibus.set_preedit(draft)
+    }
+}
+
+/// Cleanly finish a dictation session (clears pre-edit, restores user's IBus layout, starts portal idle auto-close timer).
+pub fn CursorCascade.on_dictation_end(mut c: CursorCascade) needs { std.sys.Clock, voice_ui.IbusBackend } {
+    if c.ibus_active {
+        c.ibus.deactivate()
+        c.ibus_active = false
+    }
+    if c.portal_ready {
+        c.portal_idle_timer = std.time.Timer.start()
+    }
+}
+
+/// Non-blocking 50 Hz maintenance tick: pumps IBus callbacks, advances Portal auth, auto-closes idle ephemeral Portal.
+pub fn CursorCascade.tick(mut c: CursorCascade, info: voice_os.PlatformInfo, is_recording: bool) needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Stdio,
+    voice_ui.IbusBackend,
+    voice_ui.PortalBackend,
+} {
+    if c.ibus.is_connected() {
+        let _ = c.ibus.poll()
+    }
+    if info.session == .Wayland && c.portal_active && !c.portal_ready {
+        let pst = c.portal.poll()
+        if pst == .Ready {
+            let was_new = !c.has_portal_token
+            c.portal_ready = true
+            c.portal_idle_timer = std.time.Timer.start()
+            if c.portal.take_new_token() is .Some(new_tok) {
+                save_portal_token(new_tok)
+                c.has_portal_token = true
+            }
+            if !c.portal_logged {
+                c.portal_logged = true
+                std.sys.Stdio.eprintln("[bloody_voice] Ephemeral Wayland Portal cursor typing READY")
+                if was_new {
+                    voice_os.notify_desktop(info, "Bloody Voice — Live Cursor Ready", "Realtime speech now types directly into your cursor.")
+                }
+            }
+        } else if pst == .Unavailable {
+            c.portal_active = false
+            if !c.portal_logged {
+                c.portal_logged = true
+                std.sys.Stdio.eprintln("[bloody_voice] Wayland RemoteDesktop portal declined/unavailable")
+            }
+        }
+    }
+    // Auto-close ephemeral Portal 8s after dictation finishes so GNOME's orange top-bar indicator vanishes!
+    if !is_recording && c.portal_ready && c.has_portal_token && c.portal_idle_timer.elapsed_ms() >= 8000u64 {
+        c.portal.disconnect()
+        c.portal_ready = false
+        c.portal_active = false
+        std.sys.Stdio.eprintln("[bloody_voice] Ephemeral Portal closed while idle (top-bar indicator cleared)")
+    }
+}
+
+/// Explicitly trigger GNOME Wayland Portal authorization (only needed if both IBus and `/dev/uinput` are unavailable).
+pub fn CursorCascade.request_portal_auth(mut c: CursorCascade, info: voice_os.PlatformInfo) -> str needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+    voice_ui.PortalBackend,
+} {
+    if c.ibus.is_connected() {
+        return "ready_ibus"
+    }
+    if c.uinput.is_ready() {
+        return "ready_uinput"
+    }
+    if info.session != .Wayland || c.portal_ready {
+        return "ready"
+    }
+    c.portal_logged = false
+    let tok = load_saved_portal_token()
+    c.portal_active = c.portal.authorize(tok)
+    c.portal_idle_timer = std.time.Timer.start()
+    std.sys.Stdio.eprintln("[bloody_voice] Requesting GNOME Wayland RemoteDesktop keyboard permission...")
+    if c.portal_active { "authorizing" } else { "unavailable" }
+}
+
+priv fn hybrid_paste_with_restore(
+    info: voice_os.PlatformInfo,
+    text: str,
+    is_terminal: bool,
+    uinput: voice_ui.UinputKeyboard,
+    use_uinput: bool,
+    portal: voice_ui.PortalTyper,
+    use_portal: bool,
+) -> bool needs { std.sys.Process, std.sys.Clock, voice_ui.UinputBackend, voice_ui.PortalBackend } {
+    let prev = voice_os.read_clipboard(info)
+    if !voice_os.write_clipboard(info, text) {
+        return false
+    }
+    // Brief settle so Wayland clipboard selection propagates before paste chord.
+    std.time.sleep(std.time.millis(25i64))
+    let pasted = if use_uinput {
+        let chord = voice_os.encode_paste_chord_events(is_terminal)
+        uinput.write_events(chord)
+    } else if use_portal {
+        portal.send_paste(is_terminal)
+    } else {
+        false
+    }
+    if pasted {
+        std.time.sleep(std.time.millis(85i64))
+        if prev is .Some(old_clip) {
+            let _ = voice_os.write_clipboard(info, old_clip)
+        }
+        return true
+    }
+    false
+}
+
+/// Inject `delta_text` into the active cursor using the unified pure-Blood cascade:
+///   IBus atomic commit -> Pure-Blood uinput (or hybrid paste+restore) -> Ephemeral Portal (or hybrid paste+restore) -> OS tool -> Clipboard.
+pub fn CursorCascade.commit_text(
+    mut c: CursorCascade,
+    info: voice_os.PlatformInfo,
+    app_name: str,
+    delta_text: str,
+    full_fallback_text: str,
+) -> voice_os.InjectOutcome needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Stdio,
+    voice_ui.IbusBackend,
+    voice_ui.UinputBackend,
+    voice_ui.PortalBackend,
+} fails { voice_core.VoiceError } {
+    if delta_text.is_empty() {
+        return .TypedDirectly
+    }
+
+    // Tier 1: Native IBus Engine (only when an IME-aware input field actually holds IBus FocusIn!).
+    if c.ibus_active && c.ibus.is_focused() {
+        if c.ibus.commit_text(delta_text) {
+            return .TypedDirectly
+        }
+    }
+
+    let is_term = voice_os.is_terminal_app(app_name)
+
+    // Tier 2: Pure-Blood `/dev/uinput` Virtual Keyboard (+ Hybrid Paste+Restore for long paragraphs or Unicode/emoji!).
+    if c.uinput.is_ready() {
+        if delta_text.len() <= 48u64 && voice_os.is_pure_evdev_ascii(delta_text) {
+            let b: [u8] = delta_text
+            let all_ok = for i in 0..b.len() {
+                if voice_os.ascii_to_evdev(b[i]) is .Some(ks) {
+                    let pkt = voice_os.encode_keystroke_events(ks)
+                    if !c.uinput.write_events(pkt) {
+                        break false
+                    }
+                }
+            } else {
+                true
+            }
+            if all_ok {
+                return .TypedDirectly
+            }
+        } else {
+            if hybrid_paste_with_restore(info, delta_text, is_term, c.uinput, true, c.portal, false) {
+                return .PastedViaClipboard
+            }
+        }
+    }
+
+    // Tier 3: Ephemeral GNOME Portal (+ Hybrid Paste+Restore for long paragraphs!).
+    // If IBus lost focus mid-dictation, lazily open saved Ephemeral Portal right here!
+    if info.session == .Wayland && !c.portal_ready && !c.portal_active && c.has_portal_token {
+        let tok = load_saved_portal_token()
+        if !tok.is_empty() {
+            c.portal_active = c.portal.authorize(tok)
+            c.portal_logged = false
+        }
+    }
+    if !c.portal_ready && c.portal_active {
+        // Give silent restore_token handshake up to 250 ms to finish and persist rotated token!
+        for _ in 0..25 {
+            if c.portal.poll() == .Ready {
+                c.portal_ready = true
+                if c.portal.take_new_token() is .Some(new_tok) {
+                    save_portal_token(new_tok)
+                    c.has_portal_token = true
+                }
+                break
+            }
+            std.time.sleep(std.time.millis(10i64))
+        }
+    }
+    if c.portal_ready {
+        c.portal_idle_timer = std.time.Timer.start()
+        if delta_text.len() > 48u64 {
+            if hybrid_paste_with_restore(info, delta_text, is_term, c.uinput, false, c.portal, true) {
+                return .PastedViaClipboard
+            }
+        }
+        if c.portal.type_text(delta_text) {
+            return .TypedDirectly
+        }
+        c.portal_ready = false
+    }
+
+    // Tier 4 & 5: OS CLI injectors (`wtype`, `ydotool`, `xdotool`, macOS, Windows) -> clipboard fallback.
+    let outcome = voice_os.inject_text(info, delta_text)?
+    if outcome == .CopiedToClipboardOnly && !full_fallback_text.is_empty() && full_fallback_text != delta_text {
+        let _ = voice_os.write_clipboard(info, full_fallback_text)
+    }
+    outcome
+}
+
+/// Release all native cursor backends cleanly on daemon shutdown.
+pub fn CursorCascade.close(move c: CursorCascade) needs {
+    voice_ui.IbusBackend,
+    voice_ui.UinputBackend,
+    voice_ui.PortalBackend,
+} {
+    let CursorCascade { ibus, uinput, portal, .. } = move c
+    ibus.close()
+    uinput.close()
+    portal.close()
+}

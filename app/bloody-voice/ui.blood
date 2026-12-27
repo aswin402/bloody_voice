@@ -1,0 +1,283 @@
+namespace bloody_voice
+
+/// Build the switchable model menu entries (`*name` active, `---` separator) for the `∨` dropdown.
+pub fn build_pill_model_menu(config: voice_config.Config) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let active_asr = voice_config.resolve_moonshine_dir(config)
+    let active_slm = voice_config.resolve_slm_dir(config)
+    let asr_items: Vec<str> = []
+    let slm_items: Vec<str> = []
+
+    let dirs = voice_config.list_installed_model_dirs()
+    for dir in dirs {
+        let st = voice_asr.inspect_model_dir(dir)
+        if !st.is_ready() {
+            continue
+        }
+        let name = voice_config.model_dir_basename(dir)
+        if st.role == "asr" {
+            let active = dir == active_asr && (config.asr_provider == "moonshine" || config.asr_provider == "auto" || config.asr_provider == "local")
+            asr_items.push(if active { "*$name" } else { name })
+        } else if st.role == "slm" {
+            let active = dir == active_slm && config.cleaner_provider == "slm"
+            slm_items.push(if active { "*$name" } else { name })
+        }
+    }
+
+    let items: Vec<str> = []
+    for a in asr_items { items.push(a.clone()) }
+    if items.len() > 0u64 {
+        items.push("---")
+    }
+    items.push(if config.cleaner_provider == "tier0" { "*tier0" } else { "tier0" })
+    for s in slm_items { items.push(s.clone()) }
+    items.push("---")
+    items.push(if config.asr_provider == "auto" { "*auto" } else { "auto" })
+    if voice_config.resolve_api_key("groq").is_some() {
+        items.push(if config.asr_provider == "groq" { "*groq" } else { "groq" })
+    }
+    if voice_config.resolve_api_key("deepgram").is_some() {
+        items.push(if config.asr_provider == "deepgram" { "*deepgram" } else { "deepgram" })
+    }
+    if voice_config.resolve_api_key("openai").is_some() {
+        items.push(if config.asr_provider == "openai" { "*openai" } else { "openai" })
+    }
+    items
+}
+
+priv fn appearance_from_config(cfg: voice_config.Config) -> voice_ui.PillAppearance {
+    voice_ui.PillAppearance {
+        theme: cfg.ui_theme.clone()
+        size: cfg.ui_size.clone()
+        opacity: cfg.ui_opacity
+        wave_style: cfg.ui_wave_style.clone()
+        always_on_top: cfg.ui_always_on_top
+    }
+}
+
+priv fn persist_ui_config(cfg: voice_config.Config, info: voice_os.PlatformInfo, notify_daemon: bool) needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Stdio,
+} {
+    let path = voice_config.config_path()
+    try {
+        voice_config.save_config_at(path, cfg)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("[bloody_voice] warning: could not save UI config ($kind)")
+            return
+        }
+        std.json.Bad { .. } => {
+            std.sys.Stdio.eprintln("[bloody_voice] warning: could not format UI config JSON")
+            return
+        }
+    }
+    if notify_daemon && (std.sys.Fs.exists(info.ipc_socket_path) ?? false) {
+        let _ = try voice_os.send_ipc_command(info.ipc_socket_path, .Reload)
+    }
+}
+
+priv fn spawn_background_model_pull(info: voice_os.PlatformInfo, model_id: str) needs { std.sys.Process, std.sys.Stdio } {
+    let exe = try { std.sys.Process.self_path()? } catch {
+        std.sys.IoError { .. } => "./bloody-voice"
+    }
+    voice_os.notify_desktop(info, "Bloody Voice — Downloading", "Pulling $model_id from Hugging Face in the background...")
+    let cmd = std.sys.argv_command([exe, "model", "pull", model_id.clone(), "--use"])
+    let spawn_opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null
+        stdout: std.sys.Stream.Null
+        stderr: std.sys.Stream.Null
+        own_group: true
+        reset_sigpipe: true
+    }
+    let child = std.sys.spawn_io(cmd, spawn_opts) catch {
+        e => {
+            std.sys.Stdio.eprintln("[bloody_voice] failed spawning background model pull: $e")
+            return
+        }
+    }
+    match child.detach() {
+        .Ok(_) => {}
+        .Err(std.sys.IoDetachError { child: leftover, error }) => {
+            leftover.abort()
+            std.sys.Stdio.eprintln("[bloody_voice] warning: detach failed: $error")
+        }
+    }
+}
+
+/// Run the ultra-minimal floating pill UI connected live to the warm `bloody-voice daemon`.
+pub fn run_floating_ui() -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Stdio,
+    voice_ui.PillBackend,
+} {
+    let .Some(pill) = voice_ui.FloatingPill.open() else {
+        std.sys.Stdio.eprintln("bloody-voice ui: could not open native GTK3 floating pill (is DISPLAY or WAYLAND_DISPLAY set?)")
+        std.sys.Stdio.eprintln("TIP: Use `bloody-voice hud` for the terminal ANSI Flow Bar.")
+        return 1u8
+    }
+    defer pill.close()
+
+    let info = voice_os.detect_platform()
+    let cfg = load_cfg()
+    pill.set_appearance(appearance_from_config(cfg))
+    pill.set_models(build_pill_model_menu(cfg))
+    std.sys.Stdio.eprintln("[bloody_voice] Minimal Floating Pill active (circle: start/stop, drag: move, ∨: mode / models / UI)")
+
+    let poll_timer = std.time.Timer.start()
+    let menu_timer = std.time.Timer.start()
+    let last_state = voice_ui.PillState {
+        phase: "idle"
+        offline: true
+        dictation_style: cfg.dictation_style.clone()
+        model: voice_config.model_dir_basename(voice_config.resolve_moonshine_dir(cfg))
+        cleaner: cfg.cleaner_provider.clone()
+        bars: Vec.filled<u8>(14u64, 0u8)
+    }
+    pill.update(last_state)
+
+    while true {
+        // 1. Poll live daemon HUD state at 50 Hz (every 20ms, synced 1:1 with 20ms mic frames!).
+        if poll_timer.elapsed_ms() >= 20u64 {
+            poll_timer = std.time.Timer.start()
+            if (try voice_os.send_ipc_command(info.ipc_socket_path, .HudState)).ok() is .Some(hud_raw) && !hud_raw.is_empty() {
+                if (try std.json.decode<DaemonHudSnapshot>(hud_raw)).ok() is .Some(parsed) {
+                    last_state = voice_ui.PillState {
+                        phase: parsed.phase
+                        offline: parsed.offline
+                        cursor_ready: parsed.cursor_ready
+                        cursor_backend: parsed.cursor_backend
+                        dictation_style: parsed.dictation_style
+                        rms_level: parsed.rms_level
+                        elapsed_ms: parsed.elapsed_ms
+                        wpm: parsed.wpm
+                        bars: parsed.bars
+                        model: parsed.model
+                        cleaner: parsed.cleaner
+                        preview: parsed.last_text
+                    }
+                }
+            } else {
+                last_state.phase = "offline"
+                last_state.offline = false
+                last_state.rms_level = 0u8
+                last_state.elapsed_ms = 0u64
+                last_state.model = "daemon off"
+                last_state.bars = Vec.filled<u8>(14u64, 0u8)
+            }
+            pill.update(last_state)
+        }
+
+        // 2. Refresh installed local models & synced config periodically.
+        if menu_timer.elapsed_ms() >= 2500u64 {
+            menu_timer = std.time.Timer.start()
+            cfg = load_cfg()
+            pill.set_models(build_pill_model_menu(cfg))
+        }
+
+        // 3. Pump smooth 30 FPS Cairo animation & handle pill button + `∨` dropdown actions.
+        let action = pill.step()
+        match action {
+            .None => {}
+            .Toggle => {
+                let _ = try voice_os.send_ipc_command(info.ipc_socket_path, .Toggle)
+                poll_timer = std.time.Timer.start()
+                if (try voice_os.send_ipc_command(info.ipc_socket_path, .HudState)).ok() is .Some(hud_now) && !hud_now.is_empty() {
+                    if (try std.json.decode<DaemonHudSnapshot>(hud_now)).ok() is .Some(snap) {
+                        last_state = voice_ui.PillState {
+                            phase: snap.phase
+                            offline: snap.offline
+                            cursor_ready: snap.cursor_ready
+                            cursor_backend: snap.cursor_backend
+                            dictation_style: snap.dictation_style
+                            rms_level: snap.rms_level
+                            elapsed_ms: snap.elapsed_ms
+                            wpm: snap.wpm
+                            bars: snap.bars
+                            model: snap.model
+                            cleaner: snap.cleaner
+                            preview: snap.last_text
+                        }
+                        pill.update(last_state)
+                    }
+                }
+            }
+            .Cancel => {
+                let _ = try voice_os.send_ipc_command(info.ipc_socket_path, .Cancel)
+            }
+            .Replay => {
+                let _ = try voice_os.send_ipc_command(info.ipc_socket_path, .Replay)
+            }
+            .AuthPortal => {
+                voice_os.notify_desktop(info, "Bloody Voice — Allow Keyboard Control", "In GNOME's prompt, toggle 'Remote Interaction' ON and click 'Share' once.")
+                let _ = try voice_os.send_ipc_command(info.ipc_socket_path, .AuthPortal)
+            }
+            .SetDictationStyle { style } => {
+                cfg = load_cfg()
+                cfg.dictation_style = style.clone()
+                last_state.dictation_style = style.clone()
+                pill.update(last_state)
+                persist_ui_config(cfg, info, true)
+                if style == "realtime" && !last_state.cursor_ready {
+                    voice_os.notify_desktop(info, "Realtime Cursor — 1-Time Permission", "Toggle 'Remote Interaction' ON and click 'Share' once in GNOME's prompt to type directly at cursor.")
+                    let _ = try voice_os.send_ipc_command(info.ipc_socket_path, .AuthPortal)
+                } else {
+                    let label = if style == "realtime" { "Realtime Cursor (Wispr Flow)" } else { "Record & Text" }
+                    voice_os.notify_desktop(info, "Bloody Voice Mode", "Switched to $label")
+                }
+            }
+            .SwitchModel { target } => {
+                cfg = load_cfg()
+                let _ = save_and_reload_model_switch(mut cfg, target)
+                pill.set_models(build_pill_model_menu(cfg))
+            }
+            .PullModel { id } => {
+                spawn_background_model_pull(info, id)
+            }
+            .SetTheme { theme } => {
+                cfg = load_cfg()
+                cfg.ui_theme = theme
+                pill.set_appearance(appearance_from_config(cfg))
+                persist_ui_config(cfg, info, false)
+            }
+            .SetSize { size } => {
+                cfg = load_cfg()
+                cfg.ui_size = size
+                pill.set_appearance(appearance_from_config(cfg))
+                persist_ui_config(cfg, info, false)
+            }
+            .SetOpacity { opacity } => {
+                cfg = load_cfg()
+                cfg.ui_opacity = opacity
+                pill.set_appearance(appearance_from_config(cfg))
+                persist_ui_config(cfg, info, false)
+            }
+            .SetWaveStyle { wave } => {
+                cfg = load_cfg()
+                cfg.ui_wave_style = wave
+                pill.set_appearance(appearance_from_config(cfg))
+                persist_ui_config(cfg, info, false)
+            }
+            .ToggleAlwaysOnTop => {
+                cfg = load_cfg()
+                cfg.ui_always_on_top = !cfg.ui_always_on_top
+                pill.set_appearance(appearance_from_config(cfg))
+                persist_ui_config(cfg, info, false)
+            }
+            .Quit => {
+                break
+            }
+        }
+
+        std.time.sleep(std.time.millis(14i64))
+    }
+
+    0u8
+}

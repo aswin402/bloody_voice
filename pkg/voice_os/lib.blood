@@ -1,0 +1,10 @@
+namespace voice_os
+
+/// Render a human-readable platform summary line for `bloody-voice doctor`.
+pub fn format_platform_summary(info: PlatformInfo) -> str {
+    let desktop_s = if info.desktop.is_empty() { "unknown" } else { info.desktop.clone() }
+    let cap_s = if info.capture_tool.is_empty() { "NONE" } else { info.capture_tool.clone() }
+    let inj_s = if info.inject_tool.is_empty() { "NONE" } else { info.inject_tool.clone() }
+    let clip_s = if info.clipboard_tool.is_empty() { "NONE" } else { info.clipboard_tool.clone() }
+    "os=${info.os} session=${info.session} desktop=${desktop_s} capture=${cap_s} inject=${inj_s} clipboard=${clip_s} curl=${info.has_curl}"
+}

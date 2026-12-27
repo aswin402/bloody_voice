@@ -1,0 +1,11 @@
+Package {
+    name: "voice_asr"
+    version: "0.0.1"
+    caps: [.Fs, .Scheduler]
+    deps: [
+        Dep { name: "voice_dsp", caps: [] }
+        Dep { name: "voice_core", caps: [] }
+        Dep { name: "voice_tensor", caps: [.Fs, .Scheduler] }
+        Dep { name: "voice_tok", caps: [.Fs] }
+    ]
+}

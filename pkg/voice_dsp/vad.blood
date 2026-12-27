@@ -1,0 +1,130 @@
+namespace voice_dsp
+
+/// Configuration for pure-Blood adaptive energy + zero-crossing Voice Activity Detection.
+@derive(Copy)
+pub struct VadConfig {
+    /// Minimum absolute RMS threshold to consider speech.
+    pub min_rms: f32 = 0.009f32
+    /// Multiplier above tracked ambient noise floor required to trigger speech.
+    pub noise_multiplier: f32 = 2.6f32
+    /// Minimum zero-crossing rate for voiced speech (rejects monotonic DC capacitor ramps).
+    pub min_zcr: f32 = 0.012f32
+    /// Maximum zero-crossing rate for voiced speech (filters steady hiss/fan noise).
+    pub max_zcr: f32 = 0.45f32
+    /// Consecutive speech frames needed before emitting SpeechStart (4 * 20ms = 80ms).
+    pub onset_frames: u32 = 4u32
+    /// Consecutive silence frames allowed before ending speech (45 * 20ms = 900ms natural pause).
+    pub hangover_frames: u32 = 45u32
+    /// Pre-roll samples kept prior to SpeechStart so the first syllable is never clipped (300ms).
+    pub pre_roll_samples: u64 = 4800u64
+}
+
+pub fn VadConfig.default() -> VadConfig {
+    VadConfig {}
+}
+
+/// Pause-tolerant configuration for thoughtful / ADHD-friendly long-form dictation.
+pub fn VadConfig.think_mode() -> VadConfig {
+    VadConfig {
+        hangover_frames: 60u32
+        ..VadConfig {}
+    }
+}
+
+/// Lower threshold for quiet offices / Whisper Mode.
+pub fn VadConfig.whisper_mode() -> VadConfig {
+    VadConfig {
+        min_rms: 0.005f32
+        noise_multiplier: 2.0f32
+        ..VadConfig {}
+    }
+}
+
+/// Real-time event emitted per audio frame by `Vad`.
+@derive(Copy, Eq, Show)
+pub enum VadEvent {
+    Silence
+    SpeechStart
+    Speaking
+    SpeechEnd
+}
+
+/// Streaming Voice Activity Detector with adaptive ambient noise tracking and pre-roll buffer.
+pub struct Vad {
+    pub config: VadConfig
+    priv noise_floor: f32 = 0.005f32
+    priv in_speech: bool = false
+    priv speech_streak: u32 = 0u32
+    priv silence_streak: u32 = 0u32
+    priv pre_roll: AudioRing
+}
+
+pub fn Vad.new(config: VadConfig) -> Vad {
+    Vad {
+        config
+        pre_roll: AudioRing.with_capacity(config.pre_roll_samples)
+    }
+}
+
+pub fn Vad.is_speaking(v: Vad) -> bool {
+    v.in_speech
+}
+
+pub fn Vad.noise_floor(v: Vad) -> f32 {
+    v.noise_floor
+}
+
+pub fn Vad.reset(mut v: Vad) {
+    v.in_speech = false
+    v.speech_streak = 0u32
+    v.silence_streak = 0u32
+    v.pre_roll.clear()
+}
+
+/// Drain buffered pre-roll samples collected right before SpeechStart.
+pub fn Vad.take_pre_roll(mut v: Vad) -> Vec<f32> {
+    let out = v.pre_roll.to_vec()
+    v.pre_roll.clear()
+    out
+}
+
+/// Process one audio frame and emit the resulting VAD transition event.
+pub fn Vad.process_frame(mut v: Vad, frame: [f32]) -> VadEvent {
+    let rms = frame_rms(frame)
+    let zcr = zero_crossing_rate(frame)
+    let adaptive_threshold = std.f32.max(v.config.min_rms, v.noise_floor * v.config.noise_multiplier)
+    let is_voice = rms >= adaptive_threshold && zcr >= v.config.min_zcr && zcr <= v.config.max_zcr
+
+    if !v.in_speech {
+        v.pre_roll.push_slice(frame)
+        if is_voice {
+            v.speech_streak += 1u32
+            if v.speech_streak >= v.config.onset_frames {
+                v.in_speech = true
+                v.silence_streak = 0u32
+                return .SpeechStart
+            }
+            return .Silence
+        } else {
+            v.speech_streak = 0u32
+            // Slowly adapt noise floor downward or gently upward during silence.
+            v.noise_floor = v.noise_floor * 0.96f32 + rms * 0.04f32
+            v.noise_floor = std.f32.clamp(v.noise_floor, 0.001f32, 0.08f32)
+            return .Silence
+        }
+    }
+
+    if is_voice {
+        v.silence_streak = 0u32
+        .Speaking
+    } else {
+        v.silence_streak += 1u32
+        if v.silence_streak >= v.config.hangover_frames {
+            v.in_speech = false
+            v.speech_streak = 0u32
+            v.silence_streak = 0u32
+            return .SpeechEnd
+        }
+        .Speaking
+    }
+}

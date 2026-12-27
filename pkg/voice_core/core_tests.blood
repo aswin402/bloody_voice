@@ -1,0 +1,113 @@
+namespace voice_core
+
+priv layer MockAsr: AsrEngine {
+    fn provider_name() -> str { "mock-asr" }
+    fn transcribe(_samples_16k: [f32], _vocab: [str], _language: str) -> str fails { VoiceError } {
+        "um fix the the bug in vad dot blood wait no wav dot blood"
+    }
+}
+
+priv layer SnippetAsr: AsrEngine {
+    fn provider_name() -> str { "mock-asr" }
+    fn transcribe(_samples_16k: [f32], _vocab: [str], _language: str) -> str fails { VoiceError } {
+        "My Calendly Link."
+    }
+}
+
+test "flow state machine handles ptt, accidental tap, double-tap hands-free, and max cap" {
+    let m = FlowMachine.new(FlowConfig.default(), .Dictate)
+    // Short accidental bump (< 180 ms) cancels and arms double-tap.
+    assert m.on_event(.PttDown, 1000u64) == .StartRecording { mode: .Dictate, hands_free: false }
+    assert m.on_event(.PttUp, 1080u64) == .CancelRecording
+    assert m.phase == .Idle
+
+    // Second press within 380 ms locks Hands-Free mode.
+    assert m.on_event(.PttDown, 1250u64) == .StartRecording { mode: .Dictate, hands_free: true }
+    assert m.phase == .HandsFree
+    assert m.on_event(.PttUp, 1300u64) == .NoOp
+    assert m.phase == .HandsFree
+
+    // Tapping PTT again ends Hands-Free and processes.
+    assert m.on_event(.PttDown, 5000u64) == .StopAndProcess { mode: .Dictate }
+    assert m.phase == .Idle
+
+    // Normal held PTT (> 180 ms) processes cleanly on release.
+    assert m.on_event(.PttDown, 10000u64) == .StartRecording { mode: .Dictate, hands_free: false }
+    assert m.on_event(.PttUp, 12500u64) == .StopAndProcess { mode: .Dictate }
+
+    // Safety cap auto-stops runaway recording after 20 minutes.
+    assert m.on_event(.ToggleHandsFree, 20000u64) == .StartRecording { mode: .Dictate, hands_free: true }
+    assert m.on_event(.Tick, 20000u64 + 1200000u64) == .StopAndProcess { mode: .Dictate }
+    assert m.phase == .Idle
+}
+
+test "tier0 cleaner removes fillers, stutters, and resolves backtracking" {
+    let cleaned = tier0_clean("um let us meet at two actually make it three", .Dictate)
+    assert cleaned == "Let us meet at three."
+
+    let mid = tier0_clean("inspect foo wait no bar for bugs", .Dictate)
+    assert mid == "Inspect bar for bugs."
+
+    let scratch = tier0_clean("uh send the old report scratch that send the Q4 budget", .Dictate)
+    assert scratch == "Send the Q4 budget."
+
+    let stutter = tier0_clean("the the quick brown fox", .Casual)
+    assert stutter == "the quick brown fox"
+}
+
+test "dictionary replacement and snippet expansion work case-insensitively" {
+    let dict = [
+        DictEntry { spoken: "blood lang", written: "Blood" }
+        DictEntry { spoken: "whisper flow", written: "Wispr Flow" }
+    ]
+    let out = apply_dictionary("we built a whisper flow rival in blood lang today", dict)
+    assert out == "we built a Wispr Flow rival in Blood today"
+
+    let snippets = [
+        Snippet { cue: "my calendly link", expansion: "Book a slot on {{date}} via https://cal.example/me" }
+    ]
+    let exp = expand_snippet("My calendly link!", snippets, "2026-12-27", "gmail")
+    assert exp == .Some("Book a slot on 2026-12-27 via https://cal.example/me")
+}
+
+test "workspace file tagging injects @path in code mode without screenshots" {
+    let files = ["pkg/voice_dsp/vad.blood", "pkg/voice_dsp/wav.blood", "app/bloody-voice/main.blood"]
+    let tagged = tag_workspace_files("please check wav dot blood and main.blood!", files)
+    assert tagged == "please check @pkg/voice_dsp/wav.blood and @app/bloody-voice/main.blood!"
+}
+
+test "app-aware mode routing and correction learner" {
+    assert resolve_mode_for_app("Cursor", [], .Dictate) == .Code
+    assert resolve_mode_for_app("Slack", [], .Dictate) == .Casual
+    assert resolve_mode_for_app("Thunderbird", [], .Dictate) == .Formal
+
+    let learned = learn_corrections("open bloodie repo with kursor", "open bloody_voice repo with Cursor")
+    assert learned.len() == 2u64
+    assert learned[0].spoken == "bloodie"
+    assert learned[0].written == "bloody_voice"
+    assert learned[1].spoken == "kursor"
+    assert learned[1].written == "Cursor"
+}
+
+test "end-to-end pure pipeline runs through Blood service layers" {
+    let samples = Vec.filled<f32>(16000u64, 0.1f32) // 1 second
+    let ctx = AppContext {
+        app_name: "cursor"
+        workspace_files: ["pkg/voice_dsp/vad.blood", "pkg/voice_dsp/wav.blood"]
+    }
+    let dict = [DictEntry { spoken: "bug", written: "regression" }]
+    let snippets = [Snippet { cue: "my calendly link", expansion: "https://cal.example/{{date}}" }]
+
+    provide { MockAsr, TextCleaner.Tier0 } {
+        let t = run_pipeline(samples, ctx, .Code, dict, snippets, "", "en", "2026-12-27")?
+        assert t.audio_ms == 1000u64
+        assert t.cleaned == "Fix the regression in @pkg/voice_dsp/wav.blood"
+        assert t.wpm > 0u64
+    }
+
+    provide { SnippetAsr, TextCleaner.Tier0 } {
+        let t2 = run_pipeline(samples, ctx, .Dictate, dict, snippets, "", "en", "2026-12-27")?
+        assert t2.cleaned == "https://cal.example/2026-12-27"
+        assert t2.cleaner_provider == "snippet"
+    }
+}

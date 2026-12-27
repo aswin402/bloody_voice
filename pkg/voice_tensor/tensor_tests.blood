@@ -1,0 +1,198 @@
+namespace voice_tensor
+
+priv fn pseudo_vec(n: u64, seed: u64) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(n)
+    let st = seed
+    for _ in 0..n {
+        st = st.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+        let u = ((st >> 33u64) & 0xFFFFu64).to_f32() / 32768.0f32 - 1.0f32
+        out.push(u)
+    }
+    out
+}
+
+test "simd f32x8.fma dot product matches scalar reference across odd lengths" {
+    let a = pseudo_vec(133u64, 11u64)
+    let b = pseudo_vec(133u64, 29u64)
+    let ref_val = dot_f32_scalar(a, b)
+    let simd_val = dot_f32_simd(a, b)
+    assert std.f32.abs(ref_val - simd_val) < 0.0002f32
+}
+
+test "q8_0 i8x32.sdot and q4_0 matvec closely match fp32 reference" {
+    let rows = 16u64
+    let cols = 128u64
+    let w_data = pseudo_vec(rows * cols, 101u64)
+    let x = pseudo_vec(cols, 202u64)
+    let bias = pseudo_vec(rows, 303u64)
+
+    let w_f32 = WeightMatrix.from_f32(rows, cols, w_data.clone())?
+    let w_q8 = WeightMatrix.from_f32_quantized_q8_0(rows, cols, w_data)?
+    let w_q4 = WeightMatrix.from_f32_quantized_q4_0(rows, cols, w_data)?
+
+    let out_f32 = Vec.filled<f32>(rows, 0.0f32)
+    let out_q8 = Vec.filled<f32>(rows, 0.0f32)
+    let out_q4 = Vec.filled<f32>(rows, 0.0f32)
+
+    w_f32.matvec(x, .Some(bias), mut out_f32.view_of_mut())?
+    w_q8.matvec(x, .Some(bias), mut out_q8.view_of_mut())?
+    w_q4.matvec(x, .Some(bias), mut out_q4.view_of_mut())?
+
+    for r in 0..rows {
+        assert std.f32.abs(out_f32[r] - out_q8[r]) < 0.15f32
+        assert std.f32.abs(out_f32[r] - out_q4[r]) < 1.25f32
+    }
+}
+
+test "safetensors encode and decode round-trip across F32, F16, and BF16" {
+    let specs = [
+        SafeTensorSpec { name: "w.f32", dtype: .F32, shape: [2u64, 3u64], data_f32: [1.0f32, -2.5f32, 3.25f32, 0.0f32, 4.5f32, -1.0f32] }
+        SafeTensorSpec { name: "w.f16", dtype: .F16, shape: [4u64], data_f32: [0.5f32, -0.25f32, 1.5f32, 2.0f32] }
+        SafeTensorSpec { name: "w.bf16", dtype: .BF16, shape: [2u64], data_f32: [1.0f32, -3.0f32] }
+    ]
+    let raw = encode_safetensors(specs)
+    let st = SafeTensors.from_bytes(move raw)?
+    assert st.tensor_count() == 3u64
+    assert st.contains("w.f32")
+
+    let t32 = st.get_tensor_f32("w.f32")?
+    assert t32.shape == [2u64, 3u64]
+    assert std.f32.abs(t32.data[1] - -2.5f32) < 0.0001f32
+
+    let t16 = st.get_tensor_f32("w.f16")?
+    assert std.f32.abs(t16.data[2] - 1.5f32) < 0.002f32
+
+    let tbf = st.get_tensor_f32("w.bf16")?
+    assert std.f32.abs(tbf.data[1] - -3.0f32) < 0.02f32
+}
+
+test "gguf v3 binary parser extracts metadata and q8_0 weight matrix" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("GGUF")
+    b.push_u32_le(3u32) // version
+    b.push_u64_le(1u64) // tensor_count
+    b.push_u64_le(1u64) // kv_count
+
+    // KV 0: general.architecture = "moonshine"
+    let k = "general.architecture"
+    b.push_u64_le(k.len())
+    b.push_str(k)
+    b.push_u32_le(8u32) // string type
+    let v = "moonshine"
+    b.push_u64_le(v.len())
+    b.push_str(v)
+
+    // Tensor 0: proj [cols=32, rows=2] as Q8_0
+    let tname = "proj.weight"
+    b.push_u64_le(tname.len())
+    b.push_str(tname)
+    b.push_u32_le(2u32)
+    b.push_u64_le(32u64) // cols
+    b.push_u64_le(2u64)  // rows
+    b.push_u32_le(GGML_TYPE_Q8_0)
+    b.push_u64_le(0u64)  // rel_offset
+
+    // Pad header to 32-byte alignment
+    while (b.len() % 32u64) != 0u64 {
+        b.push_byte(0u8)
+    }
+    let row0 = Vec.filled<f32>(32u64, 1.0f32)
+    let row1 = Vec.filled<f32>(32u64, -0.5f32)
+    quantize_row_q8_0_into(row0, mut b)
+    quantize_row_q8_0_into(row1, mut b)
+
+    let gguf = GgufFile.from_bytes(std.bytes.Bytes.into_vec(move b))?
+    assert gguf.version == 3u32
+    assert gguf.get_meta_str("general.architecture") == .Some("moonshine")
+    assert gguf.tensor_count() == 1u64
+
+    let w = gguf.get_weight_matrix("proj.weight")?
+    let out = Vec.filled<f32>(2u64, 0.0f32)
+    w.matvec(Vec.filled<f32>(32u64, 1.0f32), .None, mut out.view_of_mut())?
+    assert std.f32.abs(out[0] - 32.0f32) < 0.25f32
+    assert std.f32.abs(out[1] - -16.0f32) < 0.25f32
+}
+
+test "conv1d, group_norm, partial rope, and kv-cache attention work accurately" {
+    // Conv1d: 1ch length 6, kernel 3, stride 2 -> out_len = 2
+    let x = [1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32]
+    let w = [1.0f32, 0.0f32, -1.0f32]
+    let (y, olen) = conv1d(x, 1u64, 6u64, w, .Some([0.5f32]), 1u64, 3u64, 2u64, 0u64)?
+    assert olen == 2u64
+    // [1*1 + 2*0 + 3*-1 + 0.5 = -1.5, 3*1 + 4*0 + 5*-1 + 0.5 = -1.5]
+    assert std.f32.abs(y[0] - -1.5f32) < 0.0001f32
+    assert std.f32.abs(y[1] - -1.5f32) < 0.0001f32
+
+    // Partial RoPE preserves unrotated tail channels while preserving L2 norm of rotated prefix.
+    let head = [1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32]
+    let orig_norm = dot_f32_scalar(head[0..4], head[0..4])
+    apply_rope_head(mut head, 7u64, 4u64, 10000.0f32, .Interleaved)
+    let rot_norm = dot_f32_scalar(head[0..4], head[0..4])
+    assert std.f32.abs(orig_norm - rot_norm) < 0.001f32
+    assert head[4] == 5.0f32
+    assert head[5] == 6.0f32
+
+    // KV Cache GQA step (4 query heads, 2 kv heads, head_dim 4).
+    let cache = KvCache.new(1u64, 8u64, 2u64, 4u64)
+    let k0 = [1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32]
+    let v0 = [2.0f32, 4.0f32, 6.0f32, 8.0f32, 1.0f32, 3.0f32, 5.0f32, 7.0f32]
+    let pos0 = cache.append(0u64, k0, v0)?
+    assert pos0 == 0u64
+    let q0 = Vec.filled<f32>(16u64, 0.5f32)
+    let scratch = Vec.filled<f32>(8u64, 0.0f32)
+    let attn_out = Vec.filled<f32>(16u64, 0.0f32)
+    causal_attention_from_cache(q0, cache, 0u64, 4u64, mut scratch.view_of_mut(), mut attn_out.view_of_mut())
+    // With 1 cached token, softmax weight = 1.0 so output equals V for each head's KV group.
+    assert std.f32.abs(attn_out[0] - 2.0f32) < 0.0001f32
+    assert std.f32.abs(attn_out[8] - 1.0f32) < 0.0001f32
+}
+
+test "multi-core PoolTasks matvec_par, matmul_seq_par, and conv1d_par match single-core exactly" {
+    provide { std.tasks.PoolTasks } {
+        let rows = 128u64
+        let cols = 128u64
+        let w_data = pseudo_vec(rows * cols, 77u64)
+        let x = pseudo_vec(cols, 88u64)
+        let bias = pseudo_vec(rows, 99u64)
+
+        let w_f32 = WeightMatrix.from_f32(rows, cols, w_data.clone())?
+        let w_q8 = WeightMatrix.from_f32_quantized_q8_0(rows, cols, w_data)?
+
+        let s_f32 = Vec.filled<f32>(rows, 0.0f32)
+        let p_f32 = Vec.filled<f32>(rows, 0.0f32)
+        w_f32.matvec(x, .Some(bias), mut s_f32.view_of_mut())?
+        w_f32.matvec_par(x, .Some(bias), mut p_f32.view_of_mut())?
+
+        let s_q8 = Vec.filled<f32>(rows, 0.0f32)
+        let p_q8 = Vec.filled<f32>(rows, 0.0f32)
+        w_q8.matvec(x, .Some(bias), mut s_q8.view_of_mut())?
+        w_q8.matvec_par(x, .Some(bias), mut p_q8.view_of_mut())?
+
+        for r in 0..rows {
+            assert std.f32.abs(s_f32[r] - p_f32[r]) < 0.00001f32
+            assert std.f32.abs(s_q8[r] - p_q8[r]) < 0.00001f32
+        }
+
+        // Batched sequence matmul parity
+        let seq = 8u64
+        let x_seq = pseudo_vec(seq * cols, 44u64)
+        let s_seq = Vec.filled<f32>(seq * rows, 0.0f32)
+        let p_seq = Vec.filled<f32>(seq * rows, 0.0f32)
+        w_q8.matmul_seq(x_seq, seq, .Some(bias), mut s_seq.view_of_mut())?
+        w_q8.matmul_seq_par(x_seq, seq, .Some(bias), mut p_seq.view_of_mut())?
+        for i in 0..s_seq.len() {
+            assert std.f32.abs(s_seq[i] - p_seq[i]) < 0.00001f32
+        }
+
+        // Parallel conv1d parity across 16 output channels
+        let cin = pseudo_vec(4u64 * 64u64, 55u64)
+        let cw = pseudo_vec(16u64 * 4u64 * 5u64, 66u64)
+        let cb = pseudo_vec(16u64, 77u64)
+        let (y_ser, l_ser) = conv1d(cin, 4u64, 64u64, cw, .Some(cb), 16u64, 5u64, 2u64, 0u64)?
+        let (y_par, l_par) = conv1d_par(cin, 4u64, 64u64, cw, .Some(cb), 16u64, 5u64, 2u64, 0u64)?
+        assert l_ser == l_par
+        for i in 0..y_ser.len() {
+            assert std.f32.abs(y_ser[i] - y_par[i]) < 0.00001f32
+        }
+    }
+}

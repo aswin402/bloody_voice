@@ -1,0 +1,84 @@
+namespace voice_net
+
+priv layer MockTransport: HttpTransport {
+    fn post_json(_url: str, _auth: str, _body: str, _timeout_ms: u64) -> HttpResponse fails { voice_core.VoiceError } {
+        HttpResponse {
+            status: 200u16
+            body: r#"{"choices":[{"message":{"role":"assistant","content":"\"Ship the Blood release tomorrow.\""}}]}"#
+        }
+    }
+
+    fn post_binary(_url: str, _auth: str, _ct: str, _body: [u8], _timeout_ms: u64) -> HttpResponse fails { voice_core.VoiceError } {
+        HttpResponse {
+            status: 200u16
+            body: r#"{"results":{"channels":[{"alternatives":[{"transcript":"hello from deepgram nova 3"}]}]}}"#
+        }
+    }
+
+    fn post_multipart_wav(_url: str, _auth: str, _ff: str, _fn: str, _wav: [u8], _fields: [FormField], _timeout_ms: u64) -> HttpResponse fails { voice_core.VoiceError } {
+        HttpResponse {
+            status: 200u16
+            body: r#"{"text":"  um ship the blood release tomorrow  "}"#
+        }
+    }
+}
+
+test "multipart wav builder formats RFC 7578 boundaries and headers" {
+    let fields = [FormField { name: "model", value: "whisper-large-v3-turbo" }]
+    let body = build_multipart_wav("BND123", "file", "clip.wav", b"RIFFDATA", fields)
+    let text = std.text.from_utf8_lossy(body)
+    assert text.contains("--BND123\r\n")
+    assert text.contains("name=\"model\"\r\n\r\nwhisper-large-v3-turbo\r\n")
+    assert text.contains("filename=\"clip.wav\"\r\nContent-Type: audio/wav\r\n\r\nRIFFDATA\r\n")
+    assert text.ends_with("--BND123--\r\n")
+}
+
+test "http1 parser handles plain and chunked responses" {
+    let plain = parse_http1_response(std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"ok\":true}"))?
+    assert plain.status == 200u16
+    assert plain.body == "{\"ok\":true}"
+
+    let chunked = parse_http1_response(std.bytes.of_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"))?
+    assert chunked.status == 200u16
+    assert chunked.body == "hello world"
+}
+
+test "provider parsers extract groq whisper, deepgram, and chat completions cleanly" {
+    let samples = Vec.filled<f32>(1600u64, 0.05f32)
+    provide { MockTransport } {
+        let groq_txt = transcribe_whisper_compat(
+            "https://api.groq.com/openai/v1/audio/transcriptions",
+            "test-key",
+            "whisper-large-v3-turbo",
+            samples,
+            ["Blood"],
+            "en",
+        )?
+        assert groq_txt == "um ship the blood release tomorrow"
+
+        let dg_txt = transcribe_deepgram("test-key", "nova-3", samples, "en")?
+        assert dg_txt == "hello from deepgram nova 3"
+
+        let cleaned = clean_with_chat_api(
+            ChatEndpoint {
+                url: "https://api.groq.com/openai/v1/chat/completions"
+                api_key: "test-key"
+                model: "llama-3.1-8b-instant"
+            },
+            groq_txt,
+            voice_core.AppContext { app_name: "gmail" },
+            .Formal,
+            ["Blood"],
+            "",
+        )?
+        // Accidental surrounding quotes from small LLMs are stripped cleanly.
+        assert cleaned == "Ship the Blood release tomorrow."
+    }
+}
+
+test "chat request json escapes quotes and newlines safely" {
+    let json = build_chat_request_json("llama-3.1-8b-instant", "sys \"prompt\"", "line1\nline2")
+    let parsed = std.json.Value.parse(json)?
+    let .Some(model) = parsed.get_view("model") else { assert false; return }
+    assert model.as_str() == .Some("llama-3.1-8b-instant")
+}

@@ -1,0 +1,294 @@
+namespace voice_net
+
+/// HTTP response returned by `HttpTransport`.
+@derive(Eq, Show)
+pub struct HttpResponse {
+    pub status: u16
+    pub body: str
+}
+
+/// Name/value form field pair for multipart/form-data uploads.
+@derive(Eq, Show)
+pub struct FormField {
+    pub name: str
+    pub value: str
+}
+
+/// Pluggable HTTP transport service (decouples provider logic from TLS / local TCP / test mocks).
+pub service HttpTransport {
+    fn post_json(url: str, auth_header: str, json_body: str, timeout_ms: u64) -> HttpResponse fails { voice_core.VoiceError }
+    fn post_binary(url: str, auth_header: str, content_type: str, body: [u8], timeout_ms: u64) -> HttpResponse fails { voice_core.VoiceError }
+    fn post_multipart_wav(url: str, auth_header: str, file_field: str, filename: str, wav_bytes: [u8], fields: [FormField], timeout_ms: u64) -> HttpResponse fails { voice_core.VoiceError }
+}
+
+/// Pure-Blood RFC 7578 multipart/form-data body encoder for uploading WAV audio to ASR endpoints.
+pub fn build_multipart_wav(
+    boundary: str,
+    file_field: str,
+    filename: str,
+    wav_bytes: [u8],
+    fields: [FormField],
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(wav_bytes.len() + 512u64)
+    for f in fields {
+        out.push_str("--")
+        out.push_str(boundary)
+        out.push_str("\r\nContent-Disposition: form-data; name=\"")
+        out.push_str(f.name)
+        out.push_str("\"\r\n\r\n")
+        out.push_str(f.value)
+        out.push_str("\r\n")
+    }
+    out.push_str("--")
+    out.push_str(boundary)
+    out.push_str("\r\nContent-Disposition: form-data; name=\"")
+    out.push_str(file_field)
+    out.push_str("\"; filename=\"")
+    out.push_str(filename)
+    out.push_str("\"\r\nContent-Type: audio/wav\r\n\r\n")
+    out.push_bytes(wav_bytes)
+    out.push_str("\r\n--")
+    out.push_str(boundary)
+    out.push_str("--\r\n")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Parse HTTP/1.1 response bytes (including `Transfer-Encoding: chunked`) in pure Blood.
+pub fn parse_http1_response(raw: [u8]) -> HttpResponse fails { voice_core.VoiceError } {
+    let sep = std.bytes.find(raw, 0u64, raw.len(), std.bytes.of_str("\r\n\r\n"))
+    if sep >= raw.len() {
+        fail .ParseError { detail: "missing HTTP header terminator" }
+    }
+    let header_str = std.text.from_utf8_slice(raw[0..sep]) catch {
+        _ => fail .ParseError { detail: "non-UTF8 HTTP headers" }
+    }
+    let lines = header_str.lines()
+    if lines.len() == 0u64 {
+        fail .ParseError { detail: "empty HTTP status line" }
+    }
+    let parts = voice_core.split_words(lines[0])
+    if parts.len() < 2u64 {
+        fail .ParseError { detail: "malformed HTTP status line" }
+    }
+    let status_u64 = std.num.parse_u64(parts[1]) catch {
+        _ => fail .ParseError { detail: "invalid HTTP status code" }
+    }
+    let is_chunked = voice_core.ascii_lower(header_str).contains("transfer-encoding: chunked")
+    let body_raw = raw[(sep + 4u64)..raw.len()]
+    let body_bytes = if is_chunked {
+        decode_chunked_body(body_raw)?
+    } else {
+        let copy = std.bytes.Bytes.with_capacity(body_raw.len())
+        copy.push_bytes(body_raw)
+        std.bytes.Bytes.into_vec(move copy)
+    }
+    let body = std.text.from_utf8_lossy(body_bytes)
+    HttpResponse { status: status_u64.to_u16(), body }
+}
+
+priv fn decode_chunked_body(raw: [u8]) -> Vec<u8> fails { voice_core.VoiceError } {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let pos = 0u64
+    let crlf = std.bytes.of_str("\r\n")
+    while pos < raw.len() {
+        let eol = std.bytes.find(raw, pos, raw.len(), crlf)
+        if eol >= raw.len() {
+            break
+        }
+        let size_line = std.text.from_utf8_slice(raw[pos..eol]) catch {
+            _ => fail .ParseError { detail: "invalid chunk size header" }
+        }
+        let hex_only = size_line.split(";")[0].trim()
+        let chunk_len = parse_hex_u64(hex_only)?
+        pos = eol + 2u64
+        if chunk_len == 0u64 {
+            break
+        }
+        if pos + chunk_len > raw.len() {
+            fail .ParseError { detail: "truncated HTTP chunk" }
+        }
+        out.push_bytes(raw[pos..(pos + chunk_len)])
+        pos = pos + chunk_len + 2u64
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn parse_hex_u64(s: str) -> u64 fails { voice_core.VoiceError } {
+    let b: [u8] = s
+    if b.len() == 0u64 {
+        fail .ParseError { detail: "empty hex chunk size" }
+    }
+    let acc = 0u64
+    for i in 0..b.len() {
+        let ch = b[i]
+        let digit = if ch >= '0' && ch <= '9' {
+            (ch - '0').to_u64()
+        } else if ch >= 'a' && ch <= 'f' {
+            (ch - 'a' + 10u8).to_u64()
+        } else if ch >= 'A' && ch <= 'F' {
+            (ch - 'A' + 10u8).to_u64()
+        } else {
+            fail .ParseError { detail: "non-hex digit in chunk size" }
+        }
+        acc = (acc << 4u64) | digit
+    }
+    acc
+}
+
+/// Pure-Blood HTTP/1.1 POST over `std.sys.Net` TCP loopback (`127.0.0.1:port`) for local servers (e.g. Ollama).
+pub fn post_json_localhost(port: u16, path: str, auth_header: str, json_body: str, timeout_ms: u64) -> HttpResponse needs { std.sys.Net } fails { voice_core.VoiceError } {
+    let addr = std.sys.SocketAddr.V4 {
+        ip: std.sys.Ipv4Addr { addr: 0x7f000001u32 }
+        port
+    }
+    let secs = (timeout_ms / 1000u64).to_i64()
+    let nanos = ((timeout_ms % 1000u64) * 1000000u64).to_i64()
+    let timeout = Option.Some(std.os.Timespec { sec: secs, nsec: nanos })
+    let fd = std.sys.Net.connect(addr, timeout) catch {
+        e => fail .NetworkFailed { detail: "localhost connect failed: $e" }
+    }
+    defer std.sys.Net.close_quiet(move fd)
+
+    let req = std.bytes.Bytes.with_capacity(256u64 + json_body.len())
+    req.push_str("POST ")
+    req.push_str(path)
+    req.push_str(" HTTP/1.1\r\nHost: 127.0.0.1:")
+    req.push_u64(port.to_u64())
+    req.push_str("\r\nContent-Type: application/json\r\nConnection: close\r\n")
+    if !auth_header.is_empty() {
+        req.push_str("Authorization: ")
+        req.push_str(auth_header)
+        req.push_str("\r\n")
+    }
+    req.push_str("Content-Length: ")
+    req.push_u64(json_body.len())
+    req.push_str("\r\n\r\n")
+    req.push_str(json_body)
+
+    std.sys.Net.send(fd, req.view_of()) catch {
+        e => fail .NetworkFailed { detail: "localhost send failed: $e" }
+    }
+
+    let resp_buf = std.bytes.Bytes.with_capacity(4096u64)
+    while true {
+        let got = std.sys.Net.recv_upto(fd, mut resp_buf, 8192u64) catch {
+            e => fail .NetworkFailed { detail: "localhost recv failed: $e" }
+        }
+        if got == 0u64 {
+            break
+        }
+    }
+    parse_http1_response(resp_buf.view_of())?
+}
+
+/// Escape double quotes and backslashes for curl `-K -` config lines.
+priv fn curl_quote(s: str) -> str {
+    s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", " ").replace("\r", "")
+}
+
+priv fn temp_payload_path(tag: str) -> str needs { std.sys.Env, std.sys.Clock } {
+    let tmp = std.sys.Env.var("TMPDIR") ?? (std.sys.Env.var("TEMP") ?? "/tmp")
+    let now = std.sys.Clock.now()
+    std.path.join(tmp, "bloody_voice_${tag}_${now}.bin")
+}
+
+/// Execute an HTTPS request via OS-native `curl` using `-K -` stdin config so API keys never appear in `argv`.
+priv fn run_curl_post(
+    url: str,
+    auth_header: str,
+    content_type: str,
+    body_bytes: [u8],
+    timeout_ms: u64,
+) -> HttpResponse needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { voice_core.VoiceError } {
+    let payload_path = temp_payload_path("req")
+    let payload_vec = std.bytes.Bytes.with_capacity(body_bytes.len())
+    payload_vec.push_bytes(body_bytes)
+    std.sys.Fs.write(payload_path, std.bytes.Bytes.into_vec(move payload_vec)) catch {
+        e => fail .NetworkFailed { detail: "failed writing request payload: $e" }
+    }
+    defer {
+        let _ = try std.sys.Fs.remove(payload_path)
+    }
+
+    let max_secs = std.num.max(1u64, (timeout_ms + 999u64) / 1000u64)
+    let cfg = std.bytes.Bytes.with_capacity(512u64)
+    cfg.push_str("silent\nshow-error\n")
+    cfg.push_str("max-time = ")
+    cfg.push_u64(max_secs)
+    cfg.push_str("\nrequest = \"POST\"\n")
+    cfg.push_str("url = \"")
+    cfg.push_str(curl_quote(url))
+    cfg.push_str("\"\n")
+    cfg.push_str("header = \"Content-Type: ")
+    cfg.push_str(curl_quote(content_type))
+    cfg.push_str("\"\n")
+    if !auth_header.is_empty() {
+        cfg.push_str("header = \"Authorization: ")
+        cfg.push_str(curl_quote(auth_header))
+        cfg.push_str("\"\n")
+    }
+    cfg.push_str("data-binary = \"@")
+    cfg.push_str(curl_quote(payload_path))
+    cfg.push_str("\"\n")
+    cfg.push_str("write-out = \"\\n__BV_HTTP_STATUS__:%{http_code}\"\n")
+
+    let cmd = std.sys.argv_command(["curl", "-K", "-"])
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch {
+        e => fail .NetworkFailed { detail: "failed spawning curl (is curl installed?): $e" }
+    }
+    child.write_all(cfg.view_of()) catch {
+        e => {
+            child.abort()
+            fail .NetworkFailed { detail: "failed writing curl config: $e" }
+        }
+    }
+    child.close_stdin()
+    let output = child.close() catch {
+        e => fail .NetworkFailed { detail: "curl execution failed: $e" }
+    }
+
+    let marker = "\n__BV_HTTP_STATUS__:"
+    let idx = try { output.stdout.find(marker)? } catch {
+        _ => fail .NetworkFailed { detail: "curl failed: ${output.stderr.trim()}" }
+    }
+    let body_b: [u8] = output.stdout
+    let body_out = std.bytes.Bytes.with_capacity(idx)
+    body_out.push_bytes(body_b[0..idx])
+    let body = std.bytes.Bytes.into_str(move body_out) ?? ""
+
+    let status_start = idx + marker.len()
+    let status_out = std.bytes.Bytes.with_capacity(body_b.len() - status_start)
+    status_out.push_bytes(body_b[status_start..body_b.len()])
+    let status_s = (std.bytes.Bytes.into_str(move status_out) ?? "0").trim()
+    let status_u64 = std.num.parse_u64(status_s) ?? 0u64
+    if status_u64 == 0u64 {
+        fail .NetworkFailed { detail: "HTTP request failed: ${output.stderr.trim()}" }
+    }
+    HttpResponse { status: status_u64.to_u16(), body }
+}
+
+/// Cross-platform audited-TLS HTTP transport layer backed by OS-native `curl`.
+pub layer HttpTransport.Curl: HttpTransport needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    fn post_json(url: str, auth_header: str, json_body: str, timeout_ms: u64) -> HttpResponse fails { voice_core.VoiceError } {
+        run_curl_post(url, auth_header, "application/json", std.bytes.of_str(json_body), timeout_ms)?
+    }
+
+    fn post_binary(url: str, auth_header: str, content_type: str, body: [u8], timeout_ms: u64) -> HttpResponse fails { voice_core.VoiceError } {
+        run_curl_post(url, auth_header, content_type, body, timeout_ms)?
+    }
+
+    fn post_multipart_wav(
+        url: str,
+        auth_header: str,
+        file_field: str,
+        filename: str,
+        wav_bytes: [u8],
+        fields: [FormField],
+        timeout_ms: u64,
+    ) -> HttpResponse fails { voice_core.VoiceError } {
+        let boundary = "----BloodyVoiceBoundary9f3a7c"
+        let body = build_multipart_wav(boundary, file_field, filename, wav_bytes, fields)
+        let ct = "multipart/form-data; boundary=$boundary"
+        run_curl_post(url, auth_header, ct, body, timeout_ms)?
+    }
+}

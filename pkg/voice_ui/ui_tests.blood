@@ -1,0 +1,36 @@
+namespace voice_ui
+
+test "pill encodings and dropdown command parser cover modes, models, and UI customization" {
+    assert encode_phase_code("idle") == 0i32
+    assert encode_phase_code("listening") == 1i32
+    assert encode_phase_code("transcribing") == 2i32
+    assert encode_phase_code("done") == 3i32
+    assert encode_phase_code("offline") == 4i32
+
+    assert encode_theme_code("noir") == 0i32
+    assert encode_theme_code("glass") == 1i32
+    assert encode_theme_code("snow") == 2i32
+    assert encode_theme_code("crimson") == 3i32
+    assert encode_size_code("small") == 0i32
+    assert encode_size_code("medium") == 1i32
+    assert encode_size_code("large") == 2i32
+    assert encode_wave_code("diamond") == 0i32
+    assert encode_wave_code("wide") == 1i32
+    assert encode_wave_code("dots") == 2i32
+    assert encode_style_code("record") == 0i32
+    assert encode_style_code("realtime") == 1i32
+
+    assert sanitize_c_text("moonshine\0tiny") == "moonshinetiny"
+    assert parse_pill_command("toggle") == .Toggle
+    assert parse_pill_command("auth_portal") == .AuthPortal
+    assert parse_pill_command("mode:realtime") == .SetDictationStyle { style: "realtime" }
+    assert parse_pill_command("mode:record") == .SetDictationStyle { style: "record" }
+    assert parse_pill_command("model:moonshine-base") == .SwitchModel { target: "moonshine-base" }
+    assert parse_pill_command("pull:qwen2.5-0.5b") == .PullModel { id: "qwen2.5-0.5b" }
+    assert parse_pill_command("ui:theme:snow") == .SetTheme { theme: "snow" }
+    assert parse_pill_command("ui:size:large") == .SetSize { size: "large" }
+    assert parse_pill_command("ui:opacity:82") == .SetOpacity { opacity: 82u8 }
+    assert parse_pill_command("ui:wave:dots") == .SetWaveStyle { wave: "dots" }
+    assert parse_pill_command("ui:ontop:toggle") == .ToggleAlwaysOnTop
+    assert parse_pill_command("quit") == .Quit
+}

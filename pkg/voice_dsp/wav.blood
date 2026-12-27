@@ -1,0 +1,159 @@
+namespace voice_dsp
+
+/// Errors raised while decoding a RIFF/WAV file.
+@derive(Copy, Eq, Show)
+pub enum WavError {
+    TruncatedHeader
+    NotRiffWave
+    UnsupportedFormat { format_tag: u16 }
+    UnsupportedBitsPerSample { bits: u16 }
+    InvalidChannels
+    InvalidSampleRate
+    MissingDataChunk
+}
+
+/// Decoded PCM audio in normalized f32 samples (interleaved if channels > 1).
+pub struct WavAudio {
+    pub sample_rate: u32
+    pub channels: u16
+    pub samples: Vec<f32>
+}
+
+/// Convert any decoded WAV audio directly into standard 16 kHz mono f32 audio.
+pub fn WavAudio.into_16k_mono(audio: WavAudio) -> Vec<f32> {
+    let mono = downmix_to_mono(audio.samples, audio.channels)
+    resample_linear(mono, audio.sample_rate, TARGET_SAMPLE_RATE)
+}
+
+pub fn WavAudio.duration_ms(audio: WavAudio) -> u64 {
+    if audio.sample_rate == 0u32 || audio.channels == 0u16 {
+        return 0u64
+    }
+    let frames = audio.samples.len() / audio.channels.to_u64()
+    (frames * 1000u64) / audio.sample_rate.to_u64()
+}
+
+/// Encode mono or interleaved f32 samples as a standard 16-bit PCM RIFF/WAV byte buffer.
+pub fn encode_wav_pcm16(samples: [f32], sample_rate: u32, channels: u16) -> Vec<u8> {
+    let ch = if channels == 0u16 { 1u16 } else { channels }
+    let sr = if sample_rate == 0u32 { TARGET_SAMPLE_RATE } else { sample_rate }
+    let pcm = pcm_f32_to_i16le(samples)
+    let data_bytes = pcm.len().to_u32()
+    let riff_size = 36u32 + data_bytes
+    let byte_rate = sr * ch.to_u32() * 2u32
+    let block_align = ch * 2u16
+
+    let out = std.bytes.Bytes.with_capacity(44u64 + pcm.len())
+    out.push_str("RIFF")
+    out.push_u32_le(riff_size)
+    out.push_str("WAVE")
+    out.push_str("fmt ")
+    out.push_u32_le(16u32)
+    out.push_u16_le(1u16) // PCM linear quantization
+    out.push_u16_le(ch)
+    out.push_u32_le(sr)
+    out.push_u32_le(byte_rate)
+    out.push_u16_le(block_align)
+    out.push_u16_le(16u16)
+    out.push_str("data")
+    out.push_u32_le(data_bytes)
+    out.push_bytes(pcm)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn tag_eq(bytes: [u8], expected: str) -> bool {
+    let exp = std.bytes.of_str(expected)
+    if bytes.len() != exp.len() {
+        return false
+    }
+    for i in 0..bytes.len() {
+        if bytes[i] != exp[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Decode a standard 16-bit PCM (or 32-bit IEEE float) RIFF/WAV byte buffer.
+pub fn decode_wav(bytes: [u8]) -> WavAudio fails { WavError } {
+    if bytes.len() < 44u64 {
+        fail .TruncatedHeader
+    }
+    let r = std.bytes.Reader.new(bytes)
+    let .Some(riff_tag) = r.take(4u64) else { fail .TruncatedHeader }
+    let .Some(_) = r.u32_le() else { fail .TruncatedHeader }
+    let .Some(wave_tag) = r.take(4u64) else { fail .TruncatedHeader }
+    if !tag_eq(riff_tag, "RIFF") || !tag_eq(wave_tag, "WAVE") {
+        fail .NotRiffWave
+    }
+
+    let got_fmt = false
+    let format_tag = 0u16
+    let channels = 0u16
+    let sample_rate = 0u32
+    let bits_per_sample = 0u16
+
+    while r.remaining() >= 8u64 {
+        let .Some(chunk_id) = r.take(4u64) else { break }
+        let .Some(chunk_size_u32) = r.u32_le() else { break }
+        let chunk_size = chunk_size_u32.to_u64()
+        if chunk_size > r.remaining() {
+            fail .TruncatedHeader
+        }
+        let .Some(chunk_body) = r.take(chunk_size) else { fail .TruncatedHeader }
+        // RIFF chunks are word-aligned (even byte boundary).
+        if (chunk_size % 2u64) == 1u64 && r.remaining() > 0u64 {
+            let _ = r.skip(1u64)
+        }
+
+        if tag_eq(chunk_id, "fmt ") {
+            if chunk_body.len() < 16u64 {
+                fail .TruncatedHeader
+            }
+            let fr = std.bytes.Reader.new(chunk_body)
+            let .Some(ft) = fr.u16_le() else { fail .TruncatedHeader }
+            let .Some(ch) = fr.u16_le() else { fail .TruncatedHeader }
+            let .Some(sr) = fr.u32_le() else { fail .TruncatedHeader }
+            let .Some(_) = fr.u32_le() else { fail .TruncatedHeader } // byte_rate
+            let .Some(_) = fr.u16_le() else { fail .TruncatedHeader } // block_align
+            let .Some(bps) = fr.u16_le() else { fail .TruncatedHeader }
+            if ft != 1u16 && ft != 3u16 {
+                fail .UnsupportedFormat { format_tag: ft }
+            }
+            if ch == 0u16 {
+                fail .InvalidChannels
+            }
+            if sr == 0u32 {
+                fail .InvalidSampleRate
+            }
+            if (ft == 1u16 && bps != 16u16) || (ft == 3u16 && bps != 32u16) {
+                fail .UnsupportedBitsPerSample { bits: bps }
+            }
+            format_tag = ft
+            channels = ch
+            sample_rate = sr
+            bits_per_sample = bps
+            got_fmt = true
+        } else if tag_eq(chunk_id, "data") {
+            if !got_fmt {
+                fail .TruncatedHeader
+            }
+            let samples = if format_tag == 1u16 && bits_per_sample == 16u16 {
+                pcm_i16le_to_f32(chunk_body)
+            } else {
+                // IEEE 754 32-bit float PCM
+                let count = chunk_body.len() / 4u64
+                let out = Vec.with_capacity<f32>(count)
+                let dr = std.bytes.Reader.new(chunk_body)
+                for _ in 0..count {
+                    let .Some(bits) = dr.u32_le() else { break }
+                    out.push(std.f32.clamp(std.f32.from_bits(bits), -1.0f32, 1.0f32))
+                }
+                out
+            }
+            return WavAudio { sample_rate, channels, samples }
+        }
+    }
+
+    fail .MissingDataChunk
+}

@@ -1,0 +1,80 @@
+namespace voice_os
+
+test "pure-blood evdev 64-bit input_event encode/decode and hotkey mapping" {
+    let down = InputEvent {
+        sec: 1735280000i64
+        usec: 42000i64
+        ev_type: EV_KEY
+        code: KEY_RIGHTALT
+        value: KEY_VALUE_DOWN
+    }
+    let raw = encode_input_event_64(down)
+    assert raw.len() == INPUT_EVENT_SIZE_64
+    let .Some(decoded) = decode_input_event_64(raw) else { assert false; return }
+    assert decoded == down
+    assert map_input_event_to_hotkey(decoded, KEY_RIGHTALT) == .Some(.PttDown)
+
+    let up = InputEvent { value: KEY_VALUE_UP, ..down }
+    assert map_input_event_to_hotkey(up, KEY_RIGHTALT) == .Some(.PttUp)
+
+    let rep = InputEvent { value: KEY_VALUE_REPEAT, ..down }
+    assert map_input_event_to_hotkey(rep, KEY_RIGHTALT) == .None
+
+    let esc = InputEvent { code: KEY_ESC, value: KEY_VALUE_DOWN, ..down }
+    assert map_input_event_to_hotkey(esc, KEY_RIGHTALT) == .Some(.Cancel)
+}
+
+test "ipc wire command parsing round-trips cleanly" {
+    assert IpcCommand.from_wire("  TOGGLE\n") == .Some(.Toggle)
+    assert IpcCommand.from_wire("command") == .Some(.Command)
+    assert IpcCommand.from_wire("replay") == .Some(.Replay)
+    assert IpcCommand.from_wire("unknown") == .None
+    assert IpcCommand.Toggle.as_wire() == "toggle"
+}
+
+test "workspace file scanner skips .git and collects source paths" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/repo/pkg/voice_dsp")?
+        std.sys.Fs.make_dir_all("/repo/.git/objects")?
+        std.sys.write_text("/repo/pkg/voice_dsp/vad.blood", "")?
+        std.sys.write_text("/repo/pkg/voice_dsp/wav.blood", "")?
+        std.sys.write_text("/repo/.git/objects/secret", "")?
+
+        let files = scan_workspace_files("/repo", 4u32, 100u64)
+        assert files.len() == 2u64
+        assert files.contains("pkg/voice_dsp/vad.blood")
+        assert files.contains("pkg/voice_dsp/wav.blood")
+    }
+}
+
+test "key name lookup works for common ptt keys" {
+    assert key_name_to_code("RightAlt") == .Some(KEY_RIGHTALT)
+    assert key_name_to_code("capslock") == .Some(KEY_CAPSLOCK)
+    assert key_code_to_name(KEY_RIGHTALT) == "RightAlt"
+}
+
+test "pure-blood ibus address parser extracts live unix bus path" {
+    let sample = "# IBus file\nIBUS_ADDRESS=unix:path=/home/u/.cache/ibus/dbus-123,guid=abc\nIBUS_DAEMON_PID=42\n"
+    assert parse_ibus_address_text(sample) == .Some("unix:path=/home/u/.cache/ibus/dbus-123,guid=abc")
+    assert parse_ibus_address_text("# empty\n") == .None
+}
+
+test "pure-blood uinput keycode mapper and 24-byte event encoder work for text and paste chords" {
+    assert ascii_to_evdev('a') == .Some(KeyStroke { code: KEY_A, shift: false })
+    assert ascii_to_evdev('A') == .Some(KeyStroke { code: KEY_A, shift: true })
+    assert ascii_to_evdev('?') == .Some(KeyStroke { code: KEY_SLASH, shift: true })
+    assert is_pure_evdev_ascii("Hello, Blood 2026!")
+    assert !is_pure_evdev_ascii("Hello 🎙")
+
+    let evs = encode_keystroke_events(KeyStroke { code: KEY_A, shift: true })
+    assert evs.len() == INPUT_EVENT_SIZE_64 * 8u64
+
+    let paste_gui = encode_paste_chord_events(false)
+    assert paste_gui.len() == INPUT_EVENT_SIZE_64 * 8u64
+    let paste_term = encode_paste_chord_events(true)
+    assert paste_term.len() == INPUT_EVENT_SIZE_64 * 12u64
+
+    assert is_terminal_app("gnome-terminal")
+    assert is_terminal_app("kitty")
+    assert !is_terminal_app("firefox")
+}

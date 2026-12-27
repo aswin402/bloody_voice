@@ -1,0 +1,162 @@
+namespace voice_os
+
+/// Detected operating system family.
+@derive(Copy, Eq, Show)
+pub enum OsKind {
+    Linux
+    MacOs
+    Windows
+    Unknown
+}
+
+/// Detected desktop / display server session.
+@derive(Copy, Eq, Show)
+pub enum SessionKind {
+    Wayland
+    X11
+    MacAqua
+    WindowsDesktop
+    Headless
+}
+
+/// Snapshot of runtime platform capabilities detected for diagnostics and adapter routing.
+@derive(Eq, Show)
+pub struct PlatformInfo {
+    pub os: OsKind
+    pub session: SessionKind
+    pub desktop: str
+    pub capture_tool: str
+    pub inject_tool: str
+    pub clipboard_tool: str
+    pub has_curl: bool
+    pub has_evdev_access: bool
+    pub ipc_socket_path: str
+}
+
+priv fn has_cmd(name: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    std.sys.which(name, std.sys.WhichMode.AllowScripts).is_some()
+}
+
+/// Detect the current OS, display session, available audio/injection backends, and IPC socket path.
+pub fn detect_platform() -> PlatformInfo needs { std.sys.Env, std.sys.Fs } {
+    let os_hint = std.sys.Env.var("OS") ?? ""
+    let ostype = std.sys.Env.var("OSTYPE") ?? ""
+    let xdg_session = voice_core.ascii_lower(std.sys.Env.var("XDG_SESSION_TYPE") ?? "")
+    let desktop = std.sys.Env.var("XDG_CURRENT_DESKTOP") ?? ""
+
+    let is_windows = voice_core.ascii_lower(os_hint).contains("windows") || std.sys.Env.var("WINDIR").is_some()
+    let is_macos = !is_windows && (voice_core.ascii_lower(ostype).contains("darwin") || (std.sys.Fs.exists("/System/Library/CoreServices/SystemVersion.plist") ?? false))
+    let is_linux = !is_windows && !is_macos && (std.sys.Fs.exists("/proc/version") ?? false)
+
+    let os = if is_windows {
+        OsKind.Windows
+    } else if is_macos {
+        OsKind.MacOs
+    } else if is_linux {
+        OsKind.Linux
+    } else {
+        OsKind.Unknown
+    }
+
+    let session = match os {
+        .Windows => SessionKind.WindowsDesktop
+        .MacOs => SessionKind.MacAqua
+        .Linux => {
+            if xdg_session == "wayland" || std.sys.Env.var("WAYLAND_DISPLAY").is_some() {
+                SessionKind.Wayland
+            } else if xdg_session == "x11" || std.sys.Env.var("DISPLAY").is_some() {
+                SessionKind.X11
+            } else {
+                SessionKind.Headless
+            }
+        }
+        .Unknown => SessionKind.Headless
+    }
+
+    let capture_tool = match os {
+        .Linux => {
+            if has_cmd("pw-cat") {
+                "pw-cat"
+            } else if has_cmd("parec") {
+                "parec"
+            } else if has_cmd("arecord") {
+                "arecord"
+            } else if has_cmd("ffmpeg") {
+                "ffmpeg"
+            } else {
+                ""
+            }
+        }
+        .MacOs => {
+            if has_cmd("rec") {
+                "rec"
+            } else if has_cmd("ffmpeg") {
+                "ffmpeg"
+            } else {
+                ""
+            }
+        }
+        .Windows => {
+            if has_cmd("ffmpeg") { "ffmpeg" } else { "" }
+        }
+        .Unknown => ""
+    }
+
+    let is_gnome = voice_core.ascii_lower(desktop).contains("gnome")
+    let has_xwayland = std.sys.Env.var("DISPLAY").is_some()
+    let inject_tool = match session {
+        .Wayland => {
+            if !is_gnome && has_cmd("wtype") {
+                "wtype"
+            } else if has_cmd("ydotool") {
+                "ydotool"
+            } else if has_xwayland && has_cmd("xdotool") {
+                "xdotool"
+            } else if has_cmd("wl-copy") {
+                "wl-copy"
+            } else {
+                ""
+            }
+        }
+        .X11 => {
+            if has_cmd("xdotool") {
+                "xdotool"
+            } else if has_cmd("xclip") {
+                "xclip"
+            } else {
+                ""
+            }
+        }
+        .MacAqua => {
+            if has_cmd("osascript") && has_cmd("pbcopy") { "pbcopy+osascript" } else { "" }
+        }
+        .WindowsDesktop => {
+            if has_cmd("powershell") { "powershell" } else { "" }
+        }
+        .Headless => ""
+    }
+
+    let clipboard_tool = match session {
+        .Wayland => if has_cmd("wl-copy") { "wl-copy" } else { "" }
+        .X11 => if has_cmd("xclip") { "xclip" } else if has_cmd("xsel") { "xsel" } else { "" }
+        .MacAqua => if has_cmd("pbcopy") { "pbcopy" } else { "" }
+        .WindowsDesktop => if has_cmd("powershell") { "powershell" } else { "" }
+        .Headless => ""
+    }
+
+    let runtime_dir = std.sys.Env.var("XDG_RUNTIME_DIR") ?? (std.sys.Env.var("TMPDIR") ?? "/tmp")
+    let ipc_socket_path = std.path.join(runtime_dir, "bloody_voice.sock")
+    let has_evdev_access = os == .Linux && (std.sys.Fs.exists("/dev/input/event0") ?? false)
+
+    PlatformInfo {
+        os
+        session
+        desktop
+        capture_tool
+        inject_tool
+        clipboard_tool
+        has_curl: has_cmd("curl")
+        has_evdev_access
+        ipc_socket_path
+    }
+}

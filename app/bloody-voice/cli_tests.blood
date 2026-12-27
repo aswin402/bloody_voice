@@ -1,0 +1,154 @@
+namespace bloody_voice
+
+priv layer FakeHttp: voice_net.HttpTransport {
+    fn post_json(_url: str, _auth: str, _body: str, _timeout_ms: u64) -> voice_net.HttpResponse fails { voice_core.VoiceError } {
+        voice_net.HttpResponse {
+            status: 200u16
+            body: r#"{"choices":[{"message":{"content":"Cleaned by online LLM."}}]}"#
+        }
+    }
+
+    fn post_binary(_url: str, _auth: str, _ct: str, _body: [u8], _timeout_ms: u64) -> voice_net.HttpResponse fails { voice_core.VoiceError } {
+        voice_net.HttpResponse {
+            status: 200u16
+            body: r#"{"results":{"channels":[{"alternatives":[{"transcript":"hello world"}]}]}}"#
+        }
+    }
+
+    fn post_multipart_wav(_url: str, _auth: str, _ff: str, _fn: str, _wav: [u8], _fields: [voice_net.FormField], _timeout_ms: u64) -> voice_net.HttpResponse fails { voice_core.VoiceError } {
+        voice_net.HttpResponse {
+            status: 200u16
+            body: r#"{"text":"um fix wav dot blood in blood lang"}"#
+        }
+    }
+}
+
+test "end-to-end text cleanup combines dictionary, backtracking, snippets, and code @file tags" {
+    provide { std.sys.Host, std.tasks.PoolTasks, FakeHttp } {
+        let cfg = voice_config.Config.default()
+        let ctx = voice_core.AppContext {
+            app_name: "cursor"
+            workspace_files: ["pkg/voice_dsp/wav.blood", "pkg/voice_dsp/vad.blood"]
+        }
+        let cleaned = clean_text_end_to_end(
+            cfg,
+            ctx,
+            "um inspect vad dot blood wait no wav dot blood for blood lang",
+            .Code,
+            "tier0",
+            "2026-12-27",
+        )?
+        assert cleaned == "Inspect @pkg/voice_dsp/wav.blood for Blood"
+
+        let snippet_out = clean_text_end_to_end(
+            cfg,
+            ctx,
+            "today date!",
+            .Dictate,
+            "tier0",
+            "2026-12-27",
+        )?
+        assert snippet_out == "2026-12-27"
+    }
+}
+
+test "flow hud renders scrolling waveform and privacy badges cleanly" {
+    let hud = FlowHud.new(8u64)
+    hud.push_rms(0.0f32)
+    hud.push_rms(0.02f32)
+    hud.push_rms(0.25f32)
+    let line = hud.format_line("SPEAKING", .Code, true, 1250u64, "fix wav.blood")
+    assert line.contains("SPEAKING")
+    assert line.contains("code")
+    assert line.contains("OFFLINE")
+    assert line.contains("1.2s")
+    assert line.contains("\"fix wav.blood\"")
+}
+
+test "model catalog resolves moonshine, slms, and custom hf repos" {
+    let .Some(ms) = voice_net.resolve_model_spec("moonshine-tiny") else { assert false; return }
+    assert ms.hf_repo == "UsefulSensors/moonshine-tiny"
+    assert voice_net.hf_file_url(ms.hf_repo, "model.safetensors") == "https://huggingface.co/UsefulSensors/moonshine-tiny/resolve/main/model.safetensors"
+
+    let .Some(base) = voice_net.resolve_model_spec("moonshine-base") else { assert false; return }
+    assert base.subdir == "moonshine-base"
+
+    let .Some(qwen) = voice_net.resolve_model_spec("qwen2.5-1.5b") else { assert false; return }
+    assert qwen.subdir == "qwen2.5-1.5b"
+
+    let .Some(custom) = voice_net.resolve_model_spec("hf:UsefulSensors/moonshine-tiny-es") else { assert false; return }
+    assert custom.hf_repo == "UsefulSensors/moonshine-tiny-es"
+    assert custom.subdir == "moonshine-tiny-es"
+
+    let .Some(bare) = voice_net.resolve_model_spec("Qwen/Qwen2.5-0.5B-Instruct") else { assert false; return }
+    assert bare.hf_repo == "Qwen/Qwen2.5-0.5B-Instruct"
+}
+
+priv layer TestModelEnv: std.sys.Env {
+    fn var(name: str) -> Option<str> {
+        if name == "BLOODY_VOICE_DIR" { return .Some("/bv_cfg") }
+        .None
+    }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> {
+        if name == "BLOODY_VOICE_DIR" {
+            let b = std.bytes.Bytes.new()
+            b.push_str("/bv_cfg")
+            return .Some(move b)
+        }
+        .None
+    }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { [] }
+    fn arg(_i: u64) -> Option<str> { .None }
+    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { .None }
+    fn hostname() -> str fails { std.sys.IoError } { "test-host" }
+}
+
+test "local model auto-detection and switcher keep moonshine and switch asr/slm cleanly" {
+    provide { std.sys.MemFs, TestModelEnv } {
+        let ms_tiny = "/bv_cfg/models/moonshine-tiny"
+        let ms_base = "/bv_cfg/models/moonshine-base"
+        let qwen_dir = "/bv_cfg/models/qwen2.5-0.5b"
+        std.sys.Fs.make_dir_all(ms_tiny)?
+        std.sys.Fs.make_dir_all(ms_base)?
+        std.sys.Fs.make_dir_all(qwen_dir)?
+
+        std.sys.write_text(std.path.join(ms_tiny, "config.json"), r#"{"model_type":"moonshine"}"#)?
+        std.sys.write_text(std.path.join(ms_tiny, "model.safetensors"), "{}")?
+        std.sys.write_text(std.path.join(ms_tiny, "tokenizer.json"), "{}")?
+
+        std.sys.write_text(std.path.join(ms_base, "config.json"), r#"{"model_type":"moonshine"}"#)?
+        std.sys.write_text(std.path.join(ms_base, "model.safetensors"), "{}")?
+        std.sys.write_text(std.path.join(ms_base, "tokenizer.json"), "{}")?
+
+        std.sys.write_text(std.path.join(qwen_dir, "config.json"), r#"{"model_type":"qwen2"}"#)?
+        std.sys.write_text(std.path.join(qwen_dir, "model.safetensors"), "{}")?
+        std.sys.write_text(std.path.join(qwen_dir, "tokenizer.json"), "{}")?
+
+        let installed = voice_config.list_installed_model_dirs()
+        assert installed.len() == 3u64
+
+        let cfg = voice_config.Config.default()
+        let r1 = apply_model_switch(mut cfg, "moonshine-base")?
+        assert r1.contains("moonshine-base")
+        assert cfg.asr_provider == "moonshine"
+        assert cfg.moonshine_model_dir == ms_base
+
+        let r2 = apply_model_switch(mut cfg, "qwen2.5-0.5b")?
+        assert r2.contains("qwen2.5-0.5b")
+        assert cfg.cleaner_provider == "slm"
+        assert cfg.slm_model_dir == qwen_dir
+
+        // Switch back to moonshine-tiny and tier0 cleanly.
+        let _ = apply_model_switch(mut cfg, "moonshine-tiny")?
+        assert cfg.moonshine_model_dir == ms_tiny
+        let _ = apply_model_switch(mut cfg, "tier0")?
+        assert cfg.cleaner_provider == "tier0"
+
+        // Verify Floating UI model menu marks active model and includes all installed local models.
+        let menu = build_pill_model_menu(cfg)
+        assert menu.contains("*moonshine-tiny")
+        assert menu.contains("moonshine-base")
+        assert menu.contains("qwen2.5-0.5b")
+        assert menu.contains("*tier0")
+    }
+}

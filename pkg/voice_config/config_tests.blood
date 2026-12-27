@@ -1,0 +1,76 @@
+namespace voice_config
+
+test "config save and load round-trip on in-memory filesystem" {
+    provide { std.sys.MemFs } {
+        let path = "/cfg/bloody_voice/config.json"
+        let initial = load_config_at(path)?
+        assert initial.asr_provider == "auto"
+        assert initial.dictionary.len() == 3u64
+
+        let updated = Config {
+            whisper_mode: true
+            cleaner_provider: "groq"
+            ..initial
+        }
+        save_config_at(path, updated)?
+        let loaded = load_config_at(path)?
+        assert loaded.whisper_mode == true
+        assert loaded.cleaner_provider == "groq"
+        assert loaded.snippets.len() == 2u64
+
+        // Existing older config.json without new UI/realtime fields must decode cleanly with defaults.
+        let legacy_path = "/cfg/bloody_voice/legacy.json"
+        std.sys.write_text(legacy_path, r#"{"asr_provider":"moonshine","cleaner_provider":"tier0"}"#)?
+        let legacy = load_config_at(legacy_path)?
+        assert legacy.asr_provider == "moonshine"
+        assert legacy.dictation_style == "record"
+        assert legacy.ui_theme == "noir"
+        assert legacy.ui_size == "medium"
+        assert legacy.ui_opacity == 96u8
+        assert legacy.ui_wave_style == "diamond"
+        assert legacy.ui_always_on_top == true
+    }
+}
+
+test "history jsonl append, reload, and wpm analytics" {
+    provide { std.sys.MemFs } {
+        let path = "/cfg/bloody_voice/history.jsonl"
+        let e1 = HistoryEntry {
+            timestamp: "2026-12-27T10:00:00Z"
+            app: "cursor"
+            mode: "code"
+            asr_provider: "groq"
+            cleaner_provider: "tier0"
+            audio_ms: 10000u64
+            words: 30u64
+            wpm: 180u64
+            raw: "fix bug"
+            cleaned: "Fix bug."
+        }
+        let e2 = HistoryEntry {
+            timestamp: "2026-12-27T10:05:00Z"
+            app: "slack"
+            mode: "casual"
+            asr_provider: "groq"
+            cleaner_provider: "groq"
+            audio_ms: 20000u64
+            words: 45u64
+            wpm: 135u64
+            raw: "sounds good"
+            cleaned: "sounds good"
+        }
+        append_history_at(path, e1)?
+        append_history_at(path, e2)?
+
+        let rows = load_history_at(path)?
+        assert rows.len() == 2u64
+        assert rows[1].app == "slack"
+
+        let stats = compute_usage_stats(rows)
+        assert stats.sessions == 2u64
+        assert stats.total_words == 75u64
+        assert stats.avg_wpm == 150u64
+        // 75 words at 45 WPM = 100s typing vs 30s speaking -> 70s saved.
+        assert stats.seconds_saved == 70u64
+    }
+}

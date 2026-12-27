@@ -1,0 +1,168 @@
+namespace voice_core
+
+/// Hotkey and IPC input events consumed by the dictation state machine.
+@derive(Copy, Eq, Show)
+pub enum HotkeyEvent {
+    PttDown
+    PttUp
+    ToggleHandsFree
+    Cancel
+    CommandTrigger
+    ReplayLast
+    Tick
+}
+
+/// Active state of the voice dictation session.
+@derive(Copy, Eq, Show)
+pub enum FlowPhase {
+    Idle
+    PushToTalk
+    HandsFree
+    CommandListening
+}
+
+/// Concrete command emitted by `FlowMachine.on_event` for the daemon loop to execute.
+@derive(Copy, Eq, Show)
+pub enum FlowAction {
+    NoOp
+    StartRecording { mode: DictationMode, hands_free: bool }
+    StopAndProcess { mode: DictationMode }
+    CancelRecording
+    ReplayLast
+}
+
+/// Timing guardrails matching Wispr Flow's push-to-talk + double-tap hands-free ergonomics.
+@derive(Copy)
+pub struct FlowConfig {
+    /// Two quick PTT presses within this window lock Hands-Free mode.
+    pub double_tap_ms: u64 = 380u64
+    /// Releases faster than this on a single tap are ignored as accidental bumps (unless double-tapped).
+    pub min_ptt_ms: u64 = 180u64
+    /// Safety ceiling for hands-free recordings (20 minutes = 1,200,000 ms).
+    pub max_duration_ms: u64 = 1200000u64
+}
+
+pub fn FlowConfig.default() -> FlowConfig {
+    FlowConfig {}
+}
+
+/// Pure, deterministic state machine managing Push-to-Talk, Hands-Free, Command Mode, and guards.
+@derive(Copy)
+pub struct FlowMachine {
+    pub config: FlowConfig
+    pub phase: FlowPhase = .Idle
+    priv started_at_ms: u64 = 0u64
+    priv last_tap_up_ms: u64 = 0u64
+    priv has_last_tap: bool = false
+    priv default_mode: DictationMode = .Dictate
+}
+
+pub fn FlowMachine.new(config: FlowConfig, default_mode: DictationMode) -> FlowMachine {
+    FlowMachine { config, default_mode }
+}
+
+pub fn FlowMachine.on_event(mut m: FlowMachine, ev: HotkeyEvent, now_ms: u64) -> FlowAction {
+    match ev {
+        .Cancel => {
+            if m.phase != .Idle {
+                m.phase = .Idle
+                m.has_last_tap = false
+                return .CancelRecording
+            }
+            .NoOp
+        }
+        .ReplayLast => {
+            if m.phase == .Idle {
+                return .ReplayLast
+            }
+            .NoOp
+        }
+        .CommandTrigger => {
+            match m.phase {
+                .Idle => {
+                    m.phase = .CommandListening
+                    m.started_at_ms = now_ms
+                    .StartRecording { mode: .Command, hands_free: true }
+                }
+                .CommandListening => {
+                    m.phase = .Idle
+                    .StopAndProcess { mode: .Command }
+                }
+                _ => .NoOp
+            }
+        }
+        .ToggleHandsFree => {
+            match m.phase {
+                .Idle => {
+                    m.phase = .HandsFree
+                    m.started_at_ms = now_ms
+                    m.has_last_tap = false
+                    .StartRecording { mode: m.default_mode, hands_free: true }
+                }
+                .HandsFree | .PushToTalk => {
+                    m.phase = .Idle
+                    m.has_last_tap = false
+                    .StopAndProcess { mode: m.default_mode }
+                }
+                .CommandListening => {
+                    m.phase = .Idle
+                    .StopAndProcess { mode: .Command }
+                }
+            }
+        }
+        .PttDown => {
+            match m.phase {
+                .Idle => {
+                    if m.has_last_tap && now_ms >= m.last_tap_up_ms && (now_ms - m.last_tap_up_ms) <= m.config.double_tap_ms {
+                        m.phase = .HandsFree
+                        m.started_at_ms = now_ms
+                        m.has_last_tap = false
+                        return .StartRecording { mode: m.default_mode, hands_free: true }
+                    }
+                    m.phase = .PushToTalk
+                    m.started_at_ms = now_ms
+                    .StartRecording { mode: m.default_mode, hands_free: false }
+                }
+                .HandsFree => {
+                    // Pressing PTT again while locked in Hands-Free cleanly finishes the session.
+                    m.phase = .Idle
+                    m.has_last_tap = false
+                    .StopAndProcess { mode: m.default_mode }
+                }
+                .CommandListening => {
+                    m.phase = .Idle
+                    .StopAndProcess { mode: .Command }
+                }
+                .PushToTalk => .NoOp
+            }
+        }
+        .PttUp => {
+            match m.phase {
+                .PushToTalk => {
+                    m.phase = .Idle
+                    let held = if now_ms >= m.started_at_ms { now_ms - m.started_at_ms } else { 0u64 }
+                    if held < m.config.min_ptt_ms {
+                        // Treat ultra-short tap as either accidental bump or first tap of a double-tap.
+                        m.last_tap_up_ms = now_ms
+                        m.has_last_tap = true
+                        return .CancelRecording
+                    }
+                    m.has_last_tap = false
+                    .StopAndProcess { mode: m.default_mode }
+                }
+                _ => .NoOp
+            }
+        }
+        .Tick => {
+            if m.phase != .Idle && now_ms >= m.started_at_ms {
+                let elapsed = now_ms - m.started_at_ms
+                if elapsed >= m.config.max_duration_ms {
+                    let active_mode = if m.phase == .CommandListening { DictationMode.Command } else { m.default_mode }
+                    m.phase = .Idle
+                    return .StopAndProcess { mode: active_mode }
+                }
+            }
+            .NoOp
+        }
+    }
+}

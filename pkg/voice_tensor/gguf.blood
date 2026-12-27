@@ -1,0 +1,206 @@
+namespace voice_tensor
+
+/// GGML tensor type IDs inside GGUF v2/v3 headers.
+pub const GGML_TYPE_F32: u32 = 0u32
+pub const GGML_TYPE_F16: u32 = 1u32
+pub const GGML_TYPE_Q4_0: u32 = 2u32
+pub const GGML_TYPE_Q8_0: u32 = 8u32
+
+/// Metadata descriptor for one tensor inside a GGUF v2/v3 file.
+@derive(Eq, Show)
+pub struct GgufTensorInfo {
+    pub name: str
+    pub dims: Vec<u64>
+    pub ggml_type: u32
+    pub rel_offset: u64
+}
+
+/// Pure-Blood GGUF v2/v3 binary container reader (magic, metadata strings/u32/f32, aligned tensor table).
+pub struct GgufFile {
+    pub version: u32
+    pub alignment: u64
+    priv bytes: Vec<u8>
+    priv data_base: u64
+    priv meta_str: Map<str, str>
+    priv meta_u64: Map<str, u64>
+    priv tensors: Map<str, GgufTensorInfo>
+}
+
+priv fn gguf_read_str(mut r: std.bytes.Reader) -> str fails { TensorError } {
+    let .Some(len) = r.u64_le() else { fail .MalformedFormat { detail: "EOF reading GGUF string length" } }
+    let .Some(slice) = r.take(len) else { fail .MalformedFormat { detail: "EOF reading GGUF string bytes" } }
+    std.text.from_utf8_slice(slice) catch {
+        _ => fail .MalformedFormat { detail: "non-UTF8 GGUF string" }
+    }
+}
+
+priv fn gguf_skip_value(mut r: std.bytes.Reader, vtype: u32) fails { TensorError } {
+    // GGUF value type tags: 0=u8,1=i8,2=u16,3=i16,4=u32,5=i32,6=f32,7=bool,8=str,9=arr,10=u64,11=i64,12=f64
+    if vtype == 0u32 || vtype == 1u32 || vtype == 7u32 {
+        let .Some(_) = r.skip(1u64) else { fail .MalformedFormat { detail: "EOF skipping 1B GGUF val" } }
+        return
+    }
+    if vtype == 2u32 || vtype == 3u32 {
+        let .Some(_) = r.skip(2u64) else { fail .MalformedFormat { detail: "EOF skipping 2B GGUF val" } }
+        return
+    }
+    if vtype == 4u32 || vtype == 5u32 || vtype == 6u32 {
+        let .Some(_) = r.skip(4u64) else { fail .MalformedFormat { detail: "EOF skipping 4B GGUF val" } }
+        return
+    }
+    if vtype == 10u32 || vtype == 11u32 || vtype == 12u32 {
+        let .Some(_) = r.skip(8u64) else { fail .MalformedFormat { detail: "EOF skipping 8B GGUF val" } }
+        return
+    }
+    if vtype == 8u32 {
+        let _ = gguf_read_str(mut r)?
+        return
+    }
+    if vtype == 9u32 {
+        let .Some(elem_type) = r.u32_le() else { fail .MalformedFormat { detail: "EOF reading GGUF array elem type" } }
+        let .Some(count) = r.u64_le() else { fail .MalformedFormat { detail: "EOF reading GGUF array len" } }
+        for _ in 0..count {
+            gguf_skip_value(mut r, elem_type)?
+        }
+        return
+    }
+    fail .MalformedFormat { detail: "unknown GGUF metadata type $vtype" }
+}
+
+/// Parse an owned GGUF v2/v3 binary buffer in pure Blood.
+pub fn GgufFile.from_bytes(move bytes: Vec<u8>) -> GgufFile fails { TensorError } {
+    if bytes.len() < 24u64 {
+        fail .MalformedFormat { detail: "GGUF file shorter than 24-byte header" }
+    }
+    let r = std.bytes.Reader.new(bytes)
+    let .Some(magic) = r.take(4u64) else { fail .MalformedFormat { detail: "missing GGUF magic" } }
+    if magic[0] != 'G' || magic[1] != 'G' || magic[2] != 'U' || magic[3] != 'F' {
+        fail .MalformedFormat { detail: "invalid GGUF magic header" }
+    }
+    let .Some(version) = r.u32_le() else { fail .MalformedFormat { detail: "missing GGUF version" } }
+    if version < 2u32 || version > 3u32 {
+        fail .MalformedFormat { detail: "unsupported GGUF version $version" }
+    }
+    let .Some(tensor_count) = r.u64_le() else { fail .MalformedFormat { detail: "missing GGUF tensor count" } }
+    let .Some(kv_count) = r.u64_le() else { fail .MalformedFormat { detail: "missing GGUF kv count" } }
+
+    let meta_str: Map<str, str> = Map.new()
+    let meta_u64: Map<str, u64> = Map.new()
+    let alignment = 32u64
+
+    for _ in 0..kv_count {
+        let key = gguf_read_str(mut r)?
+        let .Some(vtype) = r.u32_le() else { fail .MalformedFormat { detail: "EOF reading GGUF kv type" } }
+        if vtype == 8u32 {
+            let val = gguf_read_str(mut r)?
+            meta_str.insert(move key, move val)
+        } else if vtype == 4u32 {
+            let .Some(v) = r.u32_le() else { fail .MalformedFormat { detail: "EOF reading GGUF u32" } }
+            if key == "general.alignment" && v > 0u32 {
+                alignment = v.to_u64()
+            }
+            meta_u64.insert(move key, v.to_u64())
+        } else if vtype == 10u32 {
+            let .Some(v) = r.u64_le() else { fail .MalformedFormat { detail: "EOF reading GGUF u64" } }
+            if key == "general.alignment" && v > 0u64 {
+                alignment = v
+            }
+            meta_u64.insert(move key, v)
+        } else {
+            gguf_skip_value(mut r, vtype)?
+        }
+    }
+
+    let tensors: Map<str, GgufTensorInfo> = Map.new()
+    for _ in 0..tensor_count {
+        let name = gguf_read_str(mut r)?
+        let .Some(n_dims) = r.u32_le() else { fail .MalformedFormat { detail: "EOF reading GGUF n_dims" } }
+        let dims = Vec.with_capacity<u64>(n_dims.to_u64())
+        for _ in 0..n_dims {
+            let .Some(d) = r.u64_le() else { fail .MalformedFormat { detail: "EOF reading GGUF dim" } }
+            dims.push(d)
+        }
+        let .Some(ggml_type) = r.u32_le() else { fail .MalformedFormat { detail: "EOF reading GGUF type" } }
+        let .Some(rel_offset) = r.u64_le() else { fail .MalformedFormat { detail: "EOF reading GGUF offset" } }
+        tensors.insert(name.clone(), GgufTensorInfo {
+            name
+            dims
+            ggml_type
+            rel_offset
+        })
+    }
+
+    let pos = r.pos()
+    let rem = pos % alignment
+    let data_base = if rem == 0u64 { pos } else { pos + (alignment - rem) }
+    if data_base > bytes.len() {
+        fail .MalformedFormat { detail: "GGUF tensor data base ($data_base) past EOF (${bytes.len()})" }
+    }
+
+    GgufFile { version, alignment, bytes, data_base, meta_str, meta_u64, tensors }
+}
+
+pub fn GgufFile.load_file(path: str) -> GgufFile needs { std.sys.Fs } fails { TensorError } {
+    let raw = std.sys.Fs.read(path) catch {
+        e => fail .IoFailed { detail: "failed reading GGUF '$path': $e" }
+    }
+    GgufFile.from_bytes(move raw)?
+}
+
+pub fn GgufFile.get_meta_str(g: GgufFile, key: str) -> Option<str> {
+    g.meta_str.lookup(key)
+}
+
+pub fn GgufFile.get_meta_u64(g: GgufFile, key: str) -> Option<u64> {
+    g.meta_u64.lookup(key)
+}
+
+pub fn GgufFile.tensor_count(g: GgufFile) -> u64 {
+    g.tensors.len()
+}
+
+/// Extract a 2D GGUF weight directly into a `WeightMatrix` (preserving native Q8_0 / Q4_0 blocks!).
+pub fn GgufFile.get_weight_matrix(g: GgufFile, name: str) -> WeightMatrix fails { TensorError } {
+    let .Some(info) = g.tensors.get_view(name) else {
+        fail .MissingTensor { name: name.clone() }
+    }
+    if info.dims.len() != 2u64 {
+        fail .ShapeMismatch { detail: "GGUF tensor '$name' expected 2D, got ${info.dims.len()}D" }
+    }
+    // GGUF stores dims innermost-first: dims[0] = cols (ne0), dims[1] = rows (ne1).
+    let cols = info.dims[0]
+    let rows = info.dims[1]
+    let numel = rows * cols
+    let abs_off = g.data_base + info.rel_offset
+    if abs_off > g.bytes.len() {
+        fail .MalformedFormat { detail: "GGUF tensor '$name' offset past EOF" }
+    }
+    let tail = g.bytes.view_of()[abs_off..g.bytes.len()]
+    if info.ggml_type == GGML_TYPE_F32 {
+        let data = decode_bytes_to_f32(tail, .F32, numel)?
+        return WeightMatrix.from_f32(rows, cols, move data)?
+    }
+    if info.ggml_type == GGML_TYPE_F16 {
+        let data = decode_bytes_to_f32(tail, .F16, numel)?
+        return WeightMatrix.from_f32(rows, cols, move data)?
+    }
+    if info.ggml_type == GGML_TYPE_Q8_0 {
+        let need = (numel / QK8_0) * Q8_0_BLOCK_BYTES
+        if tail.len() < need {
+            fail .MalformedFormat { detail: "truncated GGUF Q8_0 tensor '$name'" }
+        }
+        let buf = std.bytes.Bytes.with_capacity(need)
+        buf.push_bytes(tail[0..need])
+        return WeightMatrix.from_q8_0_blocks(rows, cols, std.bytes.Bytes.into_vec(move buf))?
+    }
+    if info.ggml_type == GGML_TYPE_Q4_0 {
+        let need = (numel / QK4_0) * Q4_0_BLOCK_BYTES
+        if tail.len() < need {
+            fail .MalformedFormat { detail: "truncated GGUF Q4_0 tensor '$name'" }
+        }
+        let buf = std.bytes.Bytes.with_capacity(need)
+        buf.push_bytes(tail[0..need])
+        return WeightMatrix.from_q4_0_blocks(rows, cols, std.bytes.Bytes.into_vec(move buf))?
+    }
+    fail .UnsupportedDType { dtype: "ggml_type=${info.ggml_type}" }
+}

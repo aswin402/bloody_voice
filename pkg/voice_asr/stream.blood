@@ -1,0 +1,87 @@
+namespace voice_asr
+
+/// Configuration for Moonshine v2-style sliding-window real-time draft -> clean commit streaming.
+@derive(Copy, Show)
+pub struct StreamConfig {
+    /// Emit a fresh interim draft preview after this many new 16 kHz samples (default 0.5 s = 8000).
+    pub draft_step_samples: u64 = 8000u64
+    /// Minimum audio length required before running the first draft pass (default 0.3 s = 4800).
+    pub min_audio_samples: u64 = 4800u64
+    /// Sliding-window attention radius in encoder frames (O(N * W) bounded draft latency).
+    pub encoder_window_radius: u64 = 32u64
+}
+
+pub fn StreamConfig.default() -> StreamConfig {
+    StreamConfig {}
+}
+
+/// Streaming transcription update for live HUD previews and final commits.
+@derive(Eq, Show)
+pub enum StreamUpdate {
+    None
+    Draft { text: str, audio_ms: u64 }
+    Final { text: str, audio_ms: u64 }
+}
+
+/// Incremental acoustic buffer driving two-stage Draft -> Clean Commit streaming with Moonshine.
+pub struct StreamingTranscriber {
+    pub config: StreamConfig
+    priv samples: Vec<f32> = []
+    priv samples_since_draft: u64 = 0u64
+    priv last_draft: str = ""
+}
+
+pub fn StreamingTranscriber.new(config: StreamConfig) -> StreamingTranscriber {
+    StreamingTranscriber { config }
+}
+
+pub fn StreamingTranscriber.reset(mut s: StreamingTranscriber) {
+    s.samples.clear()
+    s.samples_since_draft = 0u64
+    s.last_draft = ""
+}
+
+pub fn StreamingTranscriber.audio_ms(s: StreamingTranscriber) -> u64 {
+    (s.samples.len() * 1000u64) / voice_dsp.TARGET_SAMPLE_RATE.to_u64()
+}
+
+/// Append a new 16 kHz PCM chunk; emits `.Draft` whenever `draft_step_samples` of speech accumulates.
+pub fn StreamingTranscriber.push_audio(
+    mut s: StreamingTranscriber,
+    chunk_16k: [f32],
+    model: MoonshineModel,
+) -> StreamUpdate needs { std.tasks.Tasks } fails { voice_tensor.TensorError } {
+    for x in chunk_16k {
+        s.samples.push(x)
+    }
+    s.samples_since_draft += chunk_16k.len()
+    if s.samples.len() < s.config.min_audio_samples || s.samples_since_draft < s.config.draft_step_samples {
+        return .None
+    }
+    s.samples_since_draft = 0u64
+    if s.samples.len() < model.config.conv1_kernel {
+        return .None
+    }
+    let (enc_out, enc_len) = model.encode_with_window(s.samples, s.config.encoder_window_radius)?
+    let secs = std.num.max(1u64, (s.samples.len() + 15999u64) / 16000u64)
+    let max_toks = std.num.min(model.config.max_position_embeddings, secs * 6u64 + 4u64)
+    let ids = model.decode_greedy(enc_out, enc_len, max_toks)?
+    let text = model.tokenizer.decode(ids, true).trim()
+    s.last_draft = text.clone()
+    .Draft { text, audio_ms: s.audio_ms() }
+}
+
+/// Run the full-context final transcription pass across the complete utterance and reset the buffer.
+pub fn StreamingTranscriber.finish(
+    mut s: StreamingTranscriber,
+    model: MoonshineModel,
+) -> StreamUpdate needs { std.tasks.Tasks } fails { voice_tensor.TensorError } {
+    let audio_ms = s.audio_ms()
+    if s.samples.len() < model.config.conv1_kernel {
+        s.reset()
+        return .Final { text: "", audio_ms }
+    }
+    let text = model.transcribe(s.samples)?
+    s.reset()
+    .Final { text, audio_ms }
+}

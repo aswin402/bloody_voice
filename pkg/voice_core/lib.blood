@@ -1,0 +1,232 @@
+namespace voice_core
+
+/// Unified error type across ASR, cleanup, audio capture, and OS injection pipelines.
+@derive(Eq, Show)
+pub enum VoiceError {
+    EmptyAudio
+    ProviderNotConfigured { provider: str }
+    NetworkFailed { detail: str }
+    ApiError { status: u16, detail: str }
+    ParseError { detail: str }
+    AudioCaptureFailed { detail: str }
+    InjectionFailed { detail: str }
+    UnsupportedPlatform { detail: str }
+}
+
+/// Dictation style and processing mode.
+@derive(Copy, Eq, Show)
+pub enum DictationMode {
+    Dictate
+    Code
+    Formal
+    Casual
+    Command
+    Raw
+}
+
+pub fn DictationMode.as_str(m: DictationMode) -> str {
+    match m {
+        .Dictate => "dictate"
+        .Code => "code"
+        .Formal => "formal"
+        .Casual => "casual"
+        .Command => "command"
+        .Raw => "raw"
+    }
+}
+
+pub fn DictationMode.from_str(s: str) -> Option<DictationMode> {
+    let lower = ascii_lower(s.trim())
+    if lower == "dictate" || lower == "default" { return .Some(.Dictate) }
+    if lower == "code" || lower == "dev" || lower == "vibe" { return .Some(.Code) }
+    if lower == "formal" || lower == "email" { return .Some(.Formal) }
+    if lower == "casual" || lower == "chat" { return .Some(.Casual) }
+    if lower == "command" || lower == "edit" { return .Some(.Command) }
+    if lower == "raw" || lower == "verbatim" { return .Some(.Raw) }
+    .None
+}
+
+/// Privacy-safe active window and local workspace context (never captures screenshots).
+pub struct AppContext {
+    pub app_name: str = ""
+    pub window_title: str = ""
+    pub selected_text: str = ""
+    pub workspace_files: Vec<str> = []
+}
+
+pub fn AppContext.empty() -> AppContext {
+    AppContext {}
+}
+
+/// User-defined vocabulary entry mapping spoken text to preferred spelling/casing.
+@derive(Eq, Show)
+pub struct DictEntry {
+    pub spoken: str
+    pub written: str
+}
+
+/// Voice-triggered text expansion macro.
+@derive(Eq, Show)
+pub struct Snippet {
+    pub cue: str
+    pub expansion: str
+}
+
+/// Per-application automatic style rule.
+@derive(Eq, Show)
+pub struct AppProfile {
+    pub app_pattern: str
+    pub mode: DictationMode
+    pub system_hint: str = ""
+}
+
+/// Final output of one dictation cycle with timing and WPM metrics.
+@derive(Eq, Show)
+pub struct Transcript {
+    pub raw: str
+    pub cleaned: str
+    pub language: str
+    pub audio_ms: u64
+    pub wpm: u64
+    pub asr_provider: str
+    pub cleaner_provider: str
+}
+
+/// Compute words in a string separated by ASCII whitespace.
+pub fn count_words(text: str) -> u64 {
+    let b: [u8] = text
+    let words = 0u64
+    let in_word = false
+    for i in 0..b.len() {
+        let ch = b[i]
+        let is_ws = ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r'
+        if is_ws {
+            in_word = false
+        } else if !in_word {
+            words += 1u64
+            in_word = true
+        }
+    }
+    words
+}
+
+/// Compute speaking speed in words per minute (WPM).
+pub fn compute_wpm(word_count: u64, audio_ms: u64) -> u64 {
+    if word_count == 0u64 || audio_ms == 0u64 {
+        return 0u64
+    }
+    (word_count * 60000u64) / audio_ms
+}
+
+/// Pluggable Speech-to-Text engine (implemented by online providers or future native Blood ASR).
+pub service AsrEngine {
+    fn provider_name() -> str
+    fn transcribe(samples_16k: [f32], vocab: [str], language: str) -> str fails { VoiceError }
+}
+
+/// Pluggable text cleanup / rewriting engine (Tier-0 deterministic, local Blood SLM, or online LLM).
+pub service TextCleaner {
+    fn cleaner_name() -> str
+    fn clean(raw: str, ctx: AppContext, mode: DictationMode, vocab: [str], hint: str) -> str fails { VoiceError }
+}
+
+/// Pluggable OS text injection & selection capture backend.
+pub service TextInjector {
+    fn inject(text: str) fails { VoiceError }
+    fn read_selection() -> str fails { VoiceError }
+}
+
+/// Pluggable privacy-first active context probe (app class + local workspace file list).
+pub service ContextProbe {
+    fn probe() -> AppContext
+}
+
+/// Build the deduplicated vocabulary hint slice from dictionary entries.
+pub fn collect_vocab_hints(dict: [DictEntry]) -> Vec<str> {
+    let out = Vec.with_capacity<str>(dict.len())
+    for entry in dict {
+        out.push(entry.written.clone())
+    }
+    out
+}
+
+/// Execute the full pure dictation pipeline: ASR -> Tier-0 snippets/dict/tags -> TextCleaner.
+pub fn run_pipeline(
+    samples_16k: [f32],
+    ctx: AppContext,
+    mode: DictationMode,
+    dict: [DictEntry],
+    snippets: [Snippet],
+    custom_hint: str,
+    language: str,
+    date_str: str,
+) -> Transcript needs { AsrEngine, TextCleaner } fails { VoiceError } {
+    if samples_16k.len() == 0u64 {
+        fail .EmptyAudio
+    }
+    let audio_ms = (samples_16k.len() * 1000u64) / voice_dsp.TARGET_SAMPLE_RATE.to_u64()
+    let vocab = collect_vocab_hints(dict)
+    let raw = AsrEngine.transcribe(samples_16k, vocab, language)?
+    let trimmed_raw = raw.trim()
+    if trimmed_raw.is_empty() {
+        return Transcript {
+            raw: ""
+            cleaned: ""
+            language: language.clone()
+            audio_ms
+            wpm: 0u64
+            asr_provider: AsrEngine.provider_name()
+            cleaner_provider: TextCleaner.cleaner_name()
+        }
+    }
+
+    // Check exact voice snippet trigger first (zero-latency expansion bypasses LLM).
+    if expand_snippet(trimmed_raw, snippets, date_str, ctx.app_name) is .Some(expanded) {
+        let words = count_words(expanded)
+        return Transcript {
+            raw: trimmed_raw
+            cleaned: expanded
+            language: language.clone()
+            audio_ms
+            wpm: compute_wpm(words, audio_ms)
+            asr_provider: AsrEngine.provider_name()
+            cleaner_provider: "snippet"
+        }
+    }
+
+    // Raw mode skips AI rewriting and applies only dictionary spelling if desired.
+    if mode == .Raw {
+        let words = count_words(trimmed_raw)
+        let raw_copy = trimmed_raw.clone()
+        return Transcript {
+            raw: trimmed_raw
+            cleaned: raw_copy
+            language: language.clone()
+            audio_ms
+            wpm: compute_wpm(words, audio_ms)
+            asr_provider: AsrEngine.provider_name()
+            cleaner_provider: "raw"
+        }
+    }
+
+    // Run Tier-0 deterministic pass (dictionary, code @file tagging, filler cleanup) then active cleaner.
+    let pre = apply_dictionary(trimmed_raw, dict)
+    let tagged = if mode == .Code {
+        tag_workspace_files(pre, ctx.workspace_files)
+    } else {
+        pre
+    }
+    let cleaned = TextCleaner.clean(tagged, ctx, mode, vocab, custom_hint)?
+    let final_text = apply_dictionary(cleaned.trim(), dict)
+    let words = count_words(final_text)
+
+    Transcript {
+        raw: trimmed_raw
+        cleaned: final_text
+        language: language.clone()
+        audio_ms
+        wpm: compute_wpm(words, audio_ms)
+        asr_provider: AsrEngine.provider_name()
+        cleaner_provider: TextCleaner.cleaner_name()
+    }
+}

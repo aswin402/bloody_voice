@@ -1,0 +1,5 @@
+Package {
+    name: "voice_tensor"
+    version: "0.0.1"
+    caps: [.Fs, .Scheduler]
+}

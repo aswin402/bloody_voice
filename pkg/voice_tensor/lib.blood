@@ -1,0 +1,406 @@
+namespace voice_tensor
+
+/// Errors raised while loading or evaluating neural tensors and weights.
+@derive(Eq, Show)
+pub enum TensorError {
+    IoFailed { detail: str }
+    MalformedFormat { detail: str }
+    MissingTensor { name: str }
+    UnsupportedDType { dtype: str }
+    ShapeMismatch { detail: str }
+}
+
+/// Supported tensor storage element types across Safetensors and GGUF.
+@derive(Copy, Eq, Show)
+pub enum DType {
+    F32
+    F16
+    BF16
+    Q8_0
+    Q4_0
+    I8
+    U8
+}
+
+/// Convert IEEE 754 binary16 bit pattern to f32 using Blood's native `f16` intrinsic.
+pub fn f16_bits_to_f32(bits: u16) -> f32 {
+    std.f16.from_bits(bits).to_f32()
+}
+
+/// Convert f32 to IEEE 754 binary16 bit pattern using Blood's native `f16` intrinsic.
+pub fn f32_to_f16_bits(x: f32) -> u16 {
+    x.to_f16().to_bits()
+}
+
+/// Convert Brain Float 16 (BF16) upper-16-bit pattern to f32.
+pub fn bf16_bits_to_f32(bits: u16) -> f32 {
+    std.f32.from_bits(bits.to_u32() << 16u32)
+}
+
+/// Convert f32 to Brain Float 16 (BF16) with round-to-nearest-even.
+pub fn f32_to_bf16_bits(x: f32) -> u16 {
+    let bits = std.f32.to_bits(x)
+    let lsb = (bits >> 16u32) & 1u32
+    let rounded = bits.wrapping_add(0x7FFFu32.wrapping_add(lsb))
+    (rounded >> 16u32).to_u16()
+}
+
+/// Decode little-endian F32 / F16 / BF16 raw bytes into a dense `Vec<f32>`.
+pub fn decode_bytes_to_f32(raw: [u8], dtype: DType, elem_count: u64) -> Vec<f32> fails { TensorError } {
+    match dtype {
+        .F32 => {
+            if raw.len() < elem_count * 4u64 {
+                fail .MalformedFormat { detail: "truncated F32 tensor buffer" }
+            }
+            let out = Vec.with_capacity<f32>(elem_count)
+            let r = std.bytes.Reader.new(raw)
+            for _ in 0..elem_count {
+                let .Some(bits) = r.u32_le() else { fail .MalformedFormat { detail: "unexpected EOF in F32" } }
+                out.push(std.f32.from_bits(bits))
+            }
+            out
+        }
+        .F16 => {
+            if raw.len() < elem_count * 2u64 {
+                fail .MalformedFormat { detail: "truncated F16 tensor buffer" }
+            }
+            let out = Vec.with_capacity<f32>(elem_count)
+            let r = std.bytes.Reader.new(raw)
+            for _ in 0..elem_count {
+                let .Some(bits) = r.u16_le() else { fail .MalformedFormat { detail: "unexpected EOF in F16" } }
+                out.push(f16_bits_to_f32(bits))
+            }
+            out
+        }
+        .BF16 => {
+            if raw.len() < elem_count * 2u64 {
+                fail .MalformedFormat { detail: "truncated BF16 tensor buffer" }
+            }
+            let out = Vec.with_capacity<f32>(elem_count)
+            let r = std.bytes.Reader.new(raw)
+            for _ in 0..elem_count {
+                let .Some(bits) = r.u16_le() else { fail .MalformedFormat { detail: "unexpected EOF in BF16" } }
+                out.push(bf16_bits_to_f32(bits))
+            }
+            out
+        }
+        .Q8_0 => dequantize_q8_0(raw, elem_count)?
+        .Q4_0 => dequantize_q4_0(raw, elem_count)?
+        .I8 => {
+            if raw.len() < elem_count {
+                fail .MalformedFormat { detail: "truncated I8 tensor buffer" }
+            }
+            let out = Vec.with_capacity<f32>(elem_count)
+            for i in 0..elem_count {
+                out.push(raw[i].to_i8().to_f32())
+            }
+            out
+        }
+        .U8 => {
+            if raw.len() < elem_count {
+                fail .MalformedFormat { detail: "truncated U8 tensor buffer" }
+            }
+            let out = Vec.with_capacity<f32>(elem_count)
+            for i in 0..elem_count {
+                out.push(raw[i].to_f32())
+            }
+            out
+        }
+    }
+}
+
+/// Owned dense single-precision tensor with row-major layout.
+pub struct Tensor {
+    pub shape: Vec<u64>
+    pub data: Vec<f32>
+}
+
+pub fn Tensor.zeros(shape: Vec<u64>) -> Tensor {
+    let total = shape_numel(shape)
+    Tensor {
+        shape: shape.clone()
+        data: Vec.filled<f32>(total, 0.0f32)
+    }
+}
+
+pub fn shape_numel(shape: [u64]) -> u64 {
+    if shape.len() == 0u64 {
+        return 0u64
+    }
+    let acc = 1u64
+    for d in shape {
+        acc = acc * d
+    }
+    acc
+}
+
+/// Backing numeric representation for a 2D linear projection weight `[rows, cols]`.
+pub enum WeightStorage {
+    F32 { data: Vec<f32> }
+    Q8_0 { blocks: Vec<u8>, blocks_per_row: u64 }
+    Q4_0 { blocks: Vec<u8>, blocks_per_row: u64 }
+}
+
+/// Quantization-agnostic 2D weight matrix `[rows, cols]` supporting FP32 SIMD, Q8_0 SIMD (`sdot`), and Q4_0.
+pub struct WeightMatrix {
+    pub rows: u64
+    pub cols: u64
+    pub storage: WeightStorage
+}
+
+pub fn WeightMatrix.from_f32(rows: u64, cols: u64, move data: Vec<f32>) -> WeightMatrix fails { TensorError } {
+    if data.len() != rows * cols {
+        fail .ShapeMismatch { detail: "WeightMatrix expected ${rows * cols} elements, got ${data.len()}" }
+    }
+    WeightMatrix {
+        rows
+        cols
+        storage: .F32 { data }
+    }
+}
+
+/// Quantize a row-major `[rows, cols]` FP32 matrix into Q8_0 blocks (34 bytes per 32 weights) for `i8x32.sdot`.
+pub fn WeightMatrix.from_f32_quantized_q8_0(rows: u64, cols: u64, data: [f32]) -> WeightMatrix fails { TensorError } {
+    if data.len() != rows * cols {
+        fail .ShapeMismatch { detail: "WeightMatrix Q8_0 expected ${rows * cols} elements, got ${data.len()}" }
+    }
+    if (cols % QK8_0) != 0u64 {
+        // Fall back to FP32 if column count is not a multiple of 32.
+        let copy = Vec.with_capacity<f32>(data.len())
+        for i in 0..data.len() {
+            copy.push(data[i])
+        }
+        return WeightMatrix { rows, cols, storage: .F32 { data: copy } }
+    }
+    let bpr = cols / QK8_0
+    let out = std.bytes.Bytes.with_capacity(rows * bpr * Q8_0_BLOCK_BYTES)
+    for r in 0..rows {
+        let start = r * cols
+        quantize_row_q8_0_into(data[start..(start + cols)], mut out)
+    }
+    WeightMatrix {
+        rows
+        cols
+        storage: .Q8_0 { blocks: std.bytes.Bytes.into_vec(move out), blocks_per_row: bpr }
+    }
+}
+
+/// Quantize a row-major `[rows, cols]` FP32 matrix into Q4_0 blocks (18 bytes per 32 weights).
+pub fn WeightMatrix.from_f32_quantized_q4_0(rows: u64, cols: u64, data: [f32]) -> WeightMatrix fails { TensorError } {
+    if data.len() != rows * cols {
+        fail .ShapeMismatch { detail: "WeightMatrix Q4_0 expected ${rows * cols} elements, got ${data.len()}" }
+    }
+    if (cols % QK4_0) != 0u64 {
+        let copy = Vec.with_capacity<f32>(data.len())
+        for i in 0..data.len() {
+            copy.push(data[i])
+        }
+        return WeightMatrix { rows, cols, storage: .F32 { data: copy } }
+    }
+    let bpr = cols / QK4_0
+    let out = std.bytes.Bytes.with_capacity(rows * bpr * Q4_0_BLOCK_BYTES)
+    for r in 0..rows {
+        let start = r * cols
+        quantize_row_q4_0_into(data[start..(start + cols)], mut out)
+    }
+    WeightMatrix {
+        rows
+        cols
+        storage: .Q4_0 { blocks: std.bytes.Bytes.into_vec(move out), blocks_per_row: bpr }
+    }
+}
+
+pub fn WeightMatrix.from_q8_0_blocks(rows: u64, cols: u64, move blocks: Vec<u8>) -> WeightMatrix fails { TensorError } {
+    if (cols % QK8_0) != 0u64 {
+        fail .ShapeMismatch { detail: "Q8_0 cols ($cols) must be a multiple of 32" }
+    }
+    let bpr = cols / QK8_0
+    let need = rows * bpr * Q8_0_BLOCK_BYTES
+    if blocks.len() < need {
+        fail .ShapeMismatch { detail: "Q8_0 buffer too small: need $need, got ${blocks.len()}" }
+    }
+    WeightMatrix { rows, cols, storage: .Q8_0 { blocks, blocks_per_row: bpr } }
+}
+
+pub fn WeightMatrix.from_q4_0_blocks(rows: u64, cols: u64, move blocks: Vec<u8>) -> WeightMatrix fails { TensorError } {
+    if (cols % QK4_0) != 0u64 {
+        fail .ShapeMismatch { detail: "Q4_0 cols ($cols) must be a multiple of 32" }
+    }
+    let bpr = cols / QK4_0
+    let need = rows * bpr * Q4_0_BLOCK_BYTES
+    if blocks.len() < need {
+        fail .ShapeMismatch { detail: "Q4_0 buffer too small: need $need, got ${blocks.len()}" }
+    }
+    WeightMatrix { rows, cols, storage: .Q4_0 { blocks, blocks_per_row: bpr } }
+}
+
+/// Matrix-vector product `out[r] = dot(W[r, :], x) + bias[r]` using hardware SIMD kernels.
+pub fn WeightMatrix.matvec(w: WeightMatrix, x: [f32], bias: Option<[f32]>, mut out: [f32]) fails { TensorError } {
+    if x.len() != w.cols || out.len() != w.rows {
+        fail .ShapeMismatch { detail: "matvec mismatch: W=[${w.rows},${w.cols}], x=${x.len()}, out=${out.len()}" }
+    }
+    match w.storage {
+        .F32 { data } => {
+            for r in 0..w.rows {
+                let start = r * w.cols
+                let acc = dot_f32_simd(data[start..(start + w.cols)], x)
+                out[r] = if bias is .Some(b) { acc + b[r] } else { acc }
+            }
+        }
+        .Q8_0 { blocks, blocks_per_row } => {
+            // Dynamically quantize activation vector `x` to Q8_0 once, then run `i8x32.sdot` per row.
+            let qx = std.bytes.Bytes.with_capacity(blocks_per_row * Q8_0_BLOCK_BYTES)
+            quantize_row_q8_0_into(x, mut qx)
+            let qx_v = qx.view_of()
+            let row_bytes = blocks_per_row * Q8_0_BLOCK_BYTES
+            for r in 0..w.rows {
+                let off = r * row_bytes
+                let acc = dot_q8_0_q8_0_simd(blocks[off..(off + row_bytes)], qx_v, blocks_per_row)
+                out[r] = if bias is .Some(b) { acc + b[r] } else { acc }
+            }
+        }
+        .Q4_0 { blocks, blocks_per_row } => {
+            let row_bytes = blocks_per_row * Q4_0_BLOCK_BYTES
+            for r in 0..w.rows {
+                let off = r * row_bytes
+                let acc = dot_q4_0_f32(blocks[off..(off + row_bytes)], x, blocks_per_row)
+                out[r] = if bias is .Some(b) { acc + b[r] } else { acc }
+            }
+        }
+    }
+}
+
+/// Batched sequence projection `out[t, :] = W @ x[t, :] + bias` for `[seq_len, cols] -> [seq_len, rows]`.
+pub fn WeightMatrix.matmul_seq(w: WeightMatrix, x: [f32], seq_len: u64, bias: Option<[f32]>, mut out: [f32]) fails { TensorError } {
+    if x.len() != seq_len * w.cols || out.len() != seq_len * w.rows {
+        fail .ShapeMismatch { detail: "matmul_seq mismatch: seq=$seq_len W=[${w.rows},${w.cols}]" }
+    }
+    for t in 0..seq_len {
+        let x_off = t * w.cols
+        let o_off = t * w.rows
+        w.matvec(x[x_off..(x_off + w.cols)], bias, mut out[o_off..(o_off + w.rows)])?
+    }
+}
+
+/// Multi-core parallel matrix-vector product via `std.tasks.par_for_chunks_mut` (`PoolTasks`).
+pub fn WeightMatrix.matvec_par(w: WeightMatrix, x: [f32], bias: Option<[f32]>, mut out: [f32]) needs { std.tasks.Tasks } fails { TensorError } {
+    if x.len() != w.cols || out.len() != w.rows {
+        fail .ShapeMismatch { detail: "matvec_par mismatch: W=[${w.rows},${w.cols}], x=${x.len()}, out=${out.len()}" }
+    }
+    let width = std.tasks.Tasks.width()
+    if w.rows < 64u64 || (w.rows * w.cols) < 524288u64 || width <= 1u64 {
+        w.matvec(x, bias, mut out)?
+        return
+    }
+    let chunk_rows = std.num.max(16u64, (w.rows + width * 2u64 - 1u64) / (width * 2u64))
+    let cols = w.cols
+
+    match w.storage {
+        .F32 { data } => {
+            let w_slice = data.view_of()
+            std.tasks.par_for_chunks_mut(mut out, chunk_rows, { chunk_idx, mut dst =>
+                let r_start = chunk_idx * chunk_rows
+                for local_r in 0..dst.len() {
+                    let r = r_start + local_r
+                    let start = r * cols
+                    let acc = dot_f32_simd(w_slice[start..(start + cols)], x)
+                    dst[local_r] = if bias is .Some(b) { acc + b[r] } else { acc }
+                }
+            })
+        }
+        .Q8_0 { blocks, blocks_per_row } => {
+            let qx = std.bytes.Bytes.with_capacity(blocks_per_row * Q8_0_BLOCK_BYTES)
+            quantize_row_q8_0_into(x, mut qx)
+            let qx_v = qx.view_of()
+            let w_blocks = blocks.view_of()
+            let row_bytes = blocks_per_row * Q8_0_BLOCK_BYTES
+            std.tasks.par_for_chunks_mut(mut out, chunk_rows, { chunk_idx, mut dst =>
+                let r_start = chunk_idx * chunk_rows
+                for local_r in 0..dst.len() {
+                    let r = r_start + local_r
+                    let off = r * row_bytes
+                    let acc = dot_q8_0_q8_0_simd(w_blocks[off..(off + row_bytes)], qx_v, blocks_per_row)
+                    dst[local_r] = if bias is .Some(b) { acc + b[r] } else { acc }
+                }
+            })
+        }
+        .Q4_0 { blocks, blocks_per_row } => {
+            let w_blocks = blocks.view_of()
+            let row_bytes = blocks_per_row * Q4_0_BLOCK_BYTES
+            std.tasks.par_for_chunks_mut(mut out, chunk_rows, { chunk_idx, mut dst =>
+                let r_start = chunk_idx * chunk_rows
+                for local_r in 0..dst.len() {
+                    let r = r_start + local_r
+                    let off = r * row_bytes
+                    let acc = dot_q4_0_f32(w_blocks[off..(off + row_bytes)], x, blocks_per_row)
+                    dst[local_r] = if bias is .Some(b) { acc + b[r] } else { acc }
+                }
+            })
+        }
+    }
+}
+
+/// Multi-core parallel batched sequence projection `[seq_len, cols] -> [seq_len, rows]`.
+pub fn WeightMatrix.matmul_seq_par(w: WeightMatrix, x: [f32], seq_len: u64, bias: Option<[f32]>, mut out: [f32]) needs { std.tasks.Tasks } fails { TensorError } {
+    if x.len() != seq_len * w.cols || out.len() != seq_len * w.rows {
+        fail .ShapeMismatch { detail: "matmul_seq_par mismatch: seq=$seq_len W=[${w.rows},${w.cols}]" }
+    }
+    let width = std.tasks.Tasks.width()
+    if width <= 1u64 {
+        w.matmul_seq(x, seq_len, bias, mut out)?
+        return
+    }
+    if seq_len < 4u64 {
+        for t in 0..seq_len {
+            let x_off = t * w.cols
+            let o_off = t * w.rows
+            w.matvec_par(x[x_off..(x_off + w.cols)], bias, mut out[o_off..(o_off + w.rows)])?
+        }
+        return
+    }
+    // Parallelize cleanly across sequence positions (disjoint output spans of `w.rows` floats each).
+    let rows = w.rows
+    let cols = w.cols
+    match w.storage {
+        .F32 { data } => {
+            let w_slice = data.view_of()
+            std.tasks.par_for_chunks_mut(mut out, rows, { t, mut dst =>
+                let x_off = t * cols
+                let xt = x[x_off..(x_off + cols)]
+                for r in 0..rows {
+                    let start = r * cols
+                    let acc = dot_f32_simd(w_slice[start..(start + cols)], xt)
+                    dst[r] = if bias is .Some(b) { acc + b[r] } else { acc }
+                }
+            })
+        }
+        .Q8_0 { blocks, blocks_per_row } => {
+            let w_blocks = blocks.view_of()
+            let row_bytes = blocks_per_row * Q8_0_BLOCK_BYTES
+            std.tasks.par_for_chunks_mut(mut out, rows, { t, mut dst =>
+                let x_off = t * cols
+                let qx = std.bytes.Bytes.with_capacity(blocks_per_row * Q8_0_BLOCK_BYTES)
+                quantize_row_q8_0_into(x[x_off..(x_off + cols)], mut qx)
+                let qx_v = qx.view_of()
+                for r in 0..rows {
+                    let off = r * row_bytes
+                    let acc = dot_q8_0_q8_0_simd(w_blocks[off..(off + row_bytes)], qx_v, blocks_per_row)
+                    dst[r] = if bias is .Some(b) { acc + b[r] } else { acc }
+                }
+            })
+        }
+        .Q4_0 { blocks, blocks_per_row } => {
+            let w_blocks = blocks.view_of()
+            let row_bytes = blocks_per_row * Q4_0_BLOCK_BYTES
+            std.tasks.par_for_chunks_mut(mut out, rows, { t, mut dst =>
+                let x_off = t * cols
+                let xt = x[x_off..(x_off + cols)]
+                for r in 0..rows {
+                    let off = r * row_bytes
+                    let acc = dot_q4_0_f32(w_blocks[off..(off + row_bytes)], xt, blocks_per_row)
+                    dst[r] = if bias is .Some(b) { acc + b[r] } else { acc }
+                }
+            })
+        }
+    }
+}

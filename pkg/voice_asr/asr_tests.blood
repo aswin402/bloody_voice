@@ -1,0 +1,228 @@
+namespace voice_asr
+
+priv fn det_weights(n: u64, seed: u64, scale: f32) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(n)
+    let st = seed
+    for _ in 0..n {
+        st = st.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+        let u = ((st >> 33u64) & 0xFFFFu64).to_f32() / 32768.0f32 - 1.0f32
+        out.push(u * scale)
+    }
+    out
+}
+
+priv fn add_spec(mut specs: Vec<voice_tensor.SafeTensorSpec>, name: str, shape: Vec<u64>, data: Vec<f32>) {
+    specs.push(voice_tensor.SafeTensorSpec {
+        name: name.clone()
+        dtype: .F32
+        shape: shape.clone()
+        data_f32: data.clone()
+    })
+}
+
+/// Build a real miniature Moonshine checkpoint directory in MemFs (d=32, 2 heads, 1 enc + 1 dec layer, vocab=8).
+priv fn write_mini_moonshine_dir(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let cfg_json = r#"{
+        "vocab_size": 8,
+        "hidden_size": 32,
+        "intermediate_size": 64,
+        "encoder_num_hidden_layers": 1,
+        "decoder_num_hidden_layers": 1,
+        "encoder_num_attention_heads": 2,
+        "decoder_num_attention_heads": 2,
+        "max_position_embeddings": 64,
+        "partial_rotary_factor": 0.75,
+        "rope_theta": 10000.0,
+        "decoder_start_token_id": 1,
+        "eos_token_id": 2,
+        "conv1_kernel": 16,
+        "conv1_stride": 8,
+        "conv2_kernel": 5,
+        "conv2_stride": 2,
+        "conv3_kernel": 3,
+        "conv3_stride": 2
+    }"#
+    std.sys.write_text(std.path.join(dir, "config.json"), cfg_json)?
+
+    let tok_json = r#"{
+        "added_tokens": [
+            {"id": 1, "content": "<s>", "special": true},
+            {"id": 2, "content": "</s>", "special": true}
+        ],
+        "model": {
+            "vocab": {
+                "<unk>": 0,
+                "<s>": 1,
+                "</s>": 2,
+                "▁hello": 3,
+                "▁blood": 4,
+                "▁voice": 5,
+                "▁fast": 6,
+                "!": 7
+            },
+            "merges": []
+        }
+    }"#
+    std.sys.write_text(std.path.join(dir, "tokenizer.json"), tok_json)?
+
+    let d = 32u64
+    let mid = 64u64
+    let vocab = 8u64
+    let specs: Vec<voice_tensor.SafeTensorSpec> = []
+
+    // Conv stem: conv1 [32, 1, 16], groupnorm [32], conv2 [64, 32, 5], conv3 [32, 64, 3]
+    add_spec(mut specs, "model.encoder.conv1.weight", [d, 1u64, 16u64], det_weights(d * 16u64, 1u64, 0.2f32))
+    add_spec(mut specs, "model.encoder.groupnorm.weight", [d], Vec.filled<f32>(d, 1.0f32))
+    add_spec(mut specs, "model.encoder.groupnorm.bias", [d], Vec.filled<f32>(d, 0.0f32))
+    add_spec(mut specs, "model.encoder.conv2.weight", [mid, d, 5u64], det_weights(mid * d * 5u64, 2u64, 0.1f32))
+    add_spec(mut specs, "model.encoder.conv2.bias", [mid], Vec.filled<f32>(mid, 0.0f32))
+    add_spec(mut specs, "model.encoder.conv3.weight", [d, mid, 3u64], det_weights(d * mid * 3u64, 3u64, 0.1f32))
+    add_spec(mut specs, "model.encoder.conv3.bias", [d], Vec.filled<f32>(d, 0.0f32))
+
+    // Encoder layer 0
+    add_spec(mut specs, "model.encoder.layers.0.input_layernorm.weight", [d], Vec.filled<f32>(d, 1.0f32))
+    add_spec(mut specs, "model.encoder.layers.0.self_attn.q_proj.weight", [d, d], det_weights(d * d, 4u64, 0.15f32))
+    add_spec(mut specs, "model.encoder.layers.0.self_attn.k_proj.weight", [d, d], det_weights(d * d, 5u64, 0.15f32))
+    add_spec(mut specs, "model.encoder.layers.0.self_attn.v_proj.weight", [d, d], det_weights(d * d, 6u64, 0.15f32))
+    add_spec(mut specs, "model.encoder.layers.0.self_attn.o_proj.weight", [d, d], det_weights(d * d, 7u64, 0.15f32))
+    add_spec(mut specs, "model.encoder.layers.0.post_attention_layernorm.weight", [d], Vec.filled<f32>(d, 1.0f32))
+    add_spec(mut specs, "model.encoder.layers.0.mlp.fc1.weight", [mid, d], det_weights(mid * d, 8u64, 0.15f32))
+    add_spec(mut specs, "model.encoder.layers.0.mlp.fc1.bias", [mid], Vec.filled<f32>(mid, 0.0f32))
+    add_spec(mut specs, "model.encoder.layers.0.mlp.fc2.weight", [d, mid], det_weights(d * mid, 9u64, 0.15f32))
+    add_spec(mut specs, "model.encoder.layers.0.mlp.fc2.bias", [d], Vec.filled<f32>(d, 0.0f32))
+    add_spec(mut specs, "model.encoder.layer_norm.weight", [d], Vec.filled<f32>(d, 1.0f32))
+
+    // Decoder embeddings & layer 0 (fc1 = 2 * mid = 128 for SwiGLU chunk(2))
+    add_spec(mut specs, "model.decoder.embed_tokens.weight", [vocab, d], det_weights(vocab * d, 10u64, 0.3f32))
+    add_spec(mut specs, "model.decoder.layers.0.input_layernorm.weight", [d], Vec.filled<f32>(d, 1.0f32))
+    add_spec(mut specs, "model.decoder.layers.0.self_attn.q_proj.weight", [d, d], det_weights(d * d, 11u64, 0.15f32))
+    add_spec(mut specs, "model.decoder.layers.0.self_attn.k_proj.weight", [d, d], det_weights(d * d, 12u64, 0.15f32))
+    add_spec(mut specs, "model.decoder.layers.0.self_attn.v_proj.weight", [d, d], det_weights(d * d, 13u64, 0.15f32))
+    add_spec(mut specs, "model.decoder.layers.0.self_attn.o_proj.weight", [d, d], det_weights(d * d, 14u64, 0.15f32))
+    add_spec(mut specs, "model.decoder.layers.0.post_attention_layernorm.weight", [d], Vec.filled<f32>(d, 1.0f32))
+    add_spec(mut specs, "model.decoder.layers.0.encoder_attn.q_proj.weight", [d, d], det_weights(d * d, 15u64, 0.15f32))
+    add_spec(mut specs, "model.decoder.layers.0.encoder_attn.k_proj.weight", [d, d], det_weights(d * d, 16u64, 0.15f32))
+    add_spec(mut specs, "model.decoder.layers.0.encoder_attn.v_proj.weight", [d, d], det_weights(d * d, 17u64, 0.15f32))
+    add_spec(mut specs, "model.decoder.layers.0.encoder_attn.o_proj.weight", [d, d], det_weights(d * d, 18u64, 0.15f32))
+    add_spec(mut specs, "model.decoder.layers.0.final_layernorm.weight", [d], Vec.filled<f32>(d, 1.0f32))
+    add_spec(mut specs, "model.decoder.layers.0.mlp.fc1.weight", [mid * 2u64, d], det_weights(mid * 2u64 * d, 19u64, 0.15f32))
+    add_spec(mut specs, "model.decoder.layers.0.mlp.fc1.bias", [mid * 2u64], Vec.filled<f32>(mid * 2u64, 0.0f32))
+    add_spec(mut specs, "model.decoder.layers.0.mlp.fc2.weight", [d, mid], det_weights(d * mid, 20u64, 0.15f32))
+    add_spec(mut specs, "model.decoder.layers.0.mlp.fc2.bias", [d], Vec.filled<f32>(d, 0.0f32))
+    add_spec(mut specs, "model.decoder.norm.weight", [d], Vec.filled<f32>(d, 1.0f32))
+    add_spec(mut specs, "proj_out.weight", [vocab, d], det_weights(vocab * d, 21u64, 0.25f32))
+
+    let raw_st = voice_tensor.encode_safetensors(specs)
+    std.sys.Fs.write(std.path.join(dir, "model.safetensors"), raw_st)?
+}
+
+test "pure-blood moonshine end-to-end forward pass runs identically in FP32 and Q8_0 SIMD" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let dir = "/models/moonshine-mini"
+        write_mini_moonshine_dir(dir)?
+        assert inspect_model_dir(dir).is_ready()
+
+        let m_f32 = MoonshineModel.load_dir(dir, false)?
+        let m_q8 = MoonshineModel.load_dir(dir, true)?
+
+        // 512 samples of synthetic speech tone -> conv1(16,8) -> conv2(5,2) -> conv3(3,2)
+        let audio = Vec.with_capacity<f32>(512u64)
+        for i in 0..512u64 {
+            audio.push(std.f32.sin(0.12f32 * i.to_f32()) * 0.5f32)
+        }
+
+        let (enc_f32, len_f32) = m_f32.encode(audio)?
+        let (enc_q8, len_q8) = m_q8.encode(audio)?
+        assert len_f32 == len_q8
+        assert len_f32 > 0u64
+        assert enc_f32.len() == len_f32 * 32u64
+
+        let max_diff = 0.0f32
+        for i in 0..enc_f32.len() {
+            let d = std.f32.abs(enc_f32[i] - enc_q8[i])
+            if d > max_diff { max_diff = d }
+        }
+        assert max_diff < 0.08f32
+
+        let ids_f32 = m_f32.decode_greedy(enc_f32, len_f32, 6u64)?
+        let ids_q8 = m_q8.decode_greedy(enc_q8, len_q8, 6u64)?
+        assert ids_f32 == ids_q8
+
+        // Verify Moonshine v2 sliding-window streaming draft -> final commit cycle.
+        let streamer = StreamingTranscriber.new(StreamConfig {
+            draft_step_samples: 256u64
+            min_audio_samples: 256u64
+            encoder_window_radius: 4u64
+        })
+        let u1 = streamer.push_audio(audio[0..256], m_q8)?
+        assert u1 is .Draft { .. }
+        let u2 = streamer.push_audio(audio[256..512], m_q8)?
+        assert u2 is .Draft { .. }
+        let fin = streamer.finish(m_q8)?
+        assert fin is .Final { .. }
+    }
+}
+
+test "pure-blood local slm (GQA + RMSNorm + SwiGLU + KV cache) loads safetensors and generates" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let dir = "/models/slm-mini"
+        std.sys.Fs.make_dir_all(dir)?
+        let cfg_json = r#"{
+            "vocab_size": 8,
+            "hidden_size": 32,
+            "intermediate_size": 64,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "max_position_embeddings": 64,
+            "rms_norm_eps": 0.00001,
+            "rope_theta": 10000.0,
+            "bos_token_id": 1,
+            "eos_token_id": 2
+        }"#
+        std.sys.write_text(std.path.join(dir, "config.json"), cfg_json)?
+
+        let tok_json = r#"{
+            "added_tokens": [
+                {"id": 1, "content": "<s>", "special": true},
+                {"id": 2, "content": "</s>", "special": true}
+            ],
+            "model": {
+                "vocab": {
+                    "<unk>": 0, "<s>": 1, "</s>": 2, "▁": 3, "h": 4, "i": 5, "▁hi": 6, "!": 7
+                },
+                "merges": [["h", "i"], ["▁", "hi"]]
+            }
+        }"#
+        std.sys.write_text(std.path.join(dir, "tokenizer.json"), tok_json)?
+
+        let d = 32u64
+        let kv_d = 16u64 // 2 kv heads * head_dim 8
+        let mid = 64u64
+        let vocab = 8u64
+        let specs: Vec<voice_tensor.SafeTensorSpec> = []
+        add_spec(mut specs, "model.embed_tokens.weight", [vocab, d], det_weights(vocab * d, 30u64, 0.3f32))
+        add_spec(mut specs, "model.layers.0.input_layernorm.weight", [d], Vec.filled<f32>(d, 1.0f32))
+        add_spec(mut specs, "model.layers.0.self_attn.q_proj.weight", [d, d], det_weights(d * d, 31u64, 0.15f32))
+        add_spec(mut specs, "model.layers.0.self_attn.k_proj.weight", [kv_d, d], det_weights(kv_d * d, 32u64, 0.15f32))
+        add_spec(mut specs, "model.layers.0.self_attn.v_proj.weight", [kv_d, d], det_weights(kv_d * d, 33u64, 0.15f32))
+        add_spec(mut specs, "model.layers.0.self_attn.o_proj.weight", [d, d], det_weights(d * d, 34u64, 0.15f32))
+        add_spec(mut specs, "model.layers.0.post_attention_layernorm.weight", [d], Vec.filled<f32>(d, 1.0f32))
+        add_spec(mut specs, "model.layers.0.mlp.gate_proj.weight", [mid, d], det_weights(mid * d, 35u64, 0.15f32))
+        add_spec(mut specs, "model.layers.0.mlp.up_proj.weight", [mid, d], det_weights(mid * d, 36u64, 0.15f32))
+        add_spec(mut specs, "model.layers.0.mlp.down_proj.weight", [d, mid], det_weights(d * mid, 37u64, 0.15f32))
+        add_spec(mut specs, "model.norm.weight", [d], Vec.filled<f32>(d, 1.0f32))
+
+        let raw_st = voice_tensor.encode_safetensors(specs)
+        std.sys.Fs.write(std.path.join(dir, "model.safetensors"), raw_st)?
+
+        let slm = SlmModel.load_dir(dir, true)?
+        let cache = slm.new_cache(32u64)
+        let text1 = slm.generate_greedy("hi", 4u64, mut cache)?
+        // Prefix truncation + fresh reset must reproduce identical deterministic output.
+        cache.reset()
+        let text2 = slm.generate_greedy("hi", 4u64, mut cache)?
+        assert text1 == text2
+    }
+}

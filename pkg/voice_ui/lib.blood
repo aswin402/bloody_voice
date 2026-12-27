@@ -1,0 +1,524 @@
+namespace voice_ui
+
+/// Thin C ABI surface for the native OS floating pill (`gtk_pill.c` on Linux).
+pub extern service PillBackend {
+    fn open() -> i32 = "bv_pill_open"
+    fn set_appearance(
+        theme_code: i32,
+        size_code: i32,
+        opacity_pct: i32,
+        wave_style_code: i32,
+        always_on_top: i32,
+    ) = "bv_pill_set_appearance"
+    fn set_state(
+        phase_code: i32,
+        offline: i32,
+        cursor_ready: i32,
+        dictation_style_code: i32,
+        rms_level: i32,
+        elapsed_ms: u64,
+        wpm: u64,
+        @ptr bars: [u8],
+        bars_len: i32,
+        model: std.ffi.CStr,
+        cleaner: std.ffi.CStr,
+        cursor_backend: std.ffi.CStr,
+        preview: std.ffi.CStr,
+    ) = "bv_pill_set_state"
+    fn set_models(models_newline: std.ffi.CStr) = "bv_pill_set_models"
+    fn step() -> i32 = "bv_pill_step"
+    fn take_command(mut buf: [u8]) -> i32 = "bv_pill_take_command"
+    fn close() = "bv_pill_close"
+}
+
+/// User interactions and dropdown menu actions returned by the floating pill.
+@derive(Eq, Show)
+pub enum PillAction {
+    None
+    Toggle
+    Cancel
+    Replay
+    AuthPortal
+    SetDictationStyle { style: str }
+    SwitchModel { target: str }
+    PullModel { id: str }
+    SetTheme { theme: str }
+    SetSize { size: str }
+    SetOpacity { opacity: u8 }
+    SetWaveStyle { wave: str }
+    ToggleAlwaysOnTop
+    Quit
+}
+
+/// Customizable visual style for the floating pill (persisted in `config.json`).
+@derive(Eq, Show)
+pub struct PillAppearance {
+    pub theme: str = "noir"
+    pub size: str = "medium"
+    pub opacity: u8 = 96u8
+    pub wave_style: str = "diamond"
+    pub always_on_top: bool = true
+}
+
+/// Live visual state pushed from Blood's IPC client to the floating pill at ~30 FPS.
+@derive(Eq, Show)
+pub struct PillState {
+    pub phase: str = "idle"
+    pub offline: bool = true
+    pub cursor_ready: bool = false
+    pub cursor_backend: str = ""
+    pub dictation_style: str = "record"
+    pub rms_level: u8 = 0u8
+    pub elapsed_ms: u64 = 0u64
+    pub wpm: u64 = 0u64
+    pub bars: Vec<u8> = []
+    pub model: str = "moonshine-tiny"
+    pub cleaner: str = "tier0"
+    pub preview: str = ""
+}
+
+pub fn encode_phase_code(phase: str) -> i32 {
+    if phase == "listening" { return 1i32 }
+    if phase == "transcribing" { return 2i32 }
+    if phase == "done" { return 3i32 }
+    if phase == "offline" { return 4i32 }
+    0i32
+}
+
+pub fn encode_theme_code(theme: str) -> i32 {
+    if theme == "glass" { return 1i32 }
+    if theme == "snow" { return 2i32 }
+    if theme == "crimson" { return 3i32 }
+    0i32
+}
+
+pub fn encode_size_code(size: str) -> i32 {
+    if size == "small" { return 0i32 }
+    if size == "large" { return 2i32 }
+    1i32
+}
+
+pub fn encode_wave_code(wave: str) -> i32 {
+    if wave == "wide" { return 1i32 }
+    if wave == "dots" { return 2i32 }
+    0i32
+}
+
+pub fn encode_style_code(style: str) -> i32 {
+    if style == "realtime" { return 1i32 }
+    0i32
+}
+
+/// Strip NUL bytes cleanly so arbitrary text never fails `CStr.from_str`.
+pub fn sanitize_c_text(s: str) -> str {
+    s.replace("\0", "")
+}
+
+/// Parse a raw dropdown/button command string emitted by the native pill into a typed `PillAction`.
+pub fn parse_pill_command(raw: str) -> PillAction {
+    let cmd = raw.trim()
+    if cmd.is_empty() { return .None }
+    if cmd == "toggle" { return .Toggle }
+    if cmd == "cancel" { return .Cancel }
+    if cmd == "replay" { return .Replay }
+    if cmd == "auth_portal" { return .AuthPortal }
+    if cmd == "quit" { return .Quit }
+    if cmd == "ui:ontop:toggle" { return .ToggleAlwaysOnTop }
+
+    if cmd.starts_with("mode:") {
+        let val = slice_after_prefix(cmd, 5u64)
+        if val == "realtime" || val == "record" {
+            return .SetDictationStyle { style: val }
+        }
+    }
+    if cmd.starts_with("model:") {
+        let target = slice_after_prefix(cmd, 6u64)
+        if !target.is_empty() {
+            return .SwitchModel { target }
+        }
+    }
+    if cmd.starts_with("pull:") {
+        let id = slice_after_prefix(cmd, 5u64)
+        if !id.is_empty() {
+            return .PullModel { id }
+        }
+    }
+    if cmd.starts_with("ui:theme:") {
+        let theme = slice_after_prefix(cmd, 9u64)
+        if !theme.is_empty() {
+            return .SetTheme { theme }
+        }
+    }
+    if cmd.starts_with("ui:size:") {
+        let size = slice_after_prefix(cmd, 8u64)
+        if !size.is_empty() {
+            return .SetSize { size }
+        }
+    }
+    if cmd.starts_with("ui:opacity:") {
+        let op_s = slice_after_prefix(cmd, 11u64)
+        if (try std.num.parse_u64(op_s)).ok() is .Some(n) {
+            return .SetOpacity { opacity: std.num.clamp(n, 65u64, 100u64).to_u8() }
+        }
+    }
+    if cmd.starts_with("ui:wave:") {
+        let wave = slice_after_prefix(cmd, 8u64)
+        if !wave.is_empty() {
+            return .SetWaveStyle { wave }
+        }
+    }
+    .None
+}
+
+priv fn slice_after_prefix(s: str, prefix_len: u64) -> str {
+    let b: [u8] = s
+    if b.len() <= prefix_len {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(b.len() - prefix_len)
+    out.push_bytes(b[prefix_len..b.len()])
+    (std.bytes.Bytes.into_str(move out) ?? "").trim()
+}
+
+/// Owned handle to a live native floating pill window (linear so the window is always destroyed cleanly).
+pub linear struct FloatingPill {
+    priv active: bool
+}
+
+/// Open the minimal floating pill window on the user's desktop session.
+pub fn FloatingPill.open() -> Option<FloatingPill> needs { PillBackend } {
+    let rc = PillBackend.open()
+    if rc != 0i32 {
+        return .None
+    }
+    .Some(FloatingPill { active: true })
+}
+
+/// Apply live UI appearance customization (theme, size, opacity, waveform style, always-on-top).
+pub fn FloatingPill.set_appearance(pill: FloatingPill, style: PillAppearance) needs { PillBackend } {
+    if !pill.active {
+        return
+    }
+    PillBackend.set_appearance(
+        encode_theme_code(style.theme),
+        encode_size_code(style.size),
+        style.opacity.to_i32(),
+        encode_wave_code(style.wave_style),
+        if style.always_on_top { 1i32 } else { 0i32 },
+    )
+}
+
+/// Push the latest daemon visual state (phase, waveform bars, mode, active model) to the pill.
+pub fn FloatingPill.update(pill: FloatingPill, state: PillState) needs { PillBackend } {
+    if !pill.active {
+        return
+    }
+    let phase_code = encode_phase_code(state.phase)
+    let off = if state.offline { 1i32 } else { 0i32 }
+    let cur = if state.cursor_ready { 1i32 } else { 0i32 }
+    let style_code = encode_style_code(state.dictation_style)
+    let model_clean = sanitize_c_text(state.model)
+    let cleaner_clean = sanitize_c_text(state.cleaner)
+    let cursor_clean = sanitize_c_text(state.cursor_backend)
+    let preview_clean = sanitize_c_text(state.preview)
+    let bars_len = state.bars.len().to_i32()
+
+    provide { std.mem.Arena } {
+        let m_c = std.ffi.CStr.from_str(model_clean) catch { std.Malformed { .. } => c"moonshine" }
+        let c_c = std.ffi.CStr.from_str(cleaner_clean) catch { std.Malformed { .. } => c"tier0" }
+        let k_c = std.ffi.CStr.from_str(cursor_clean) catch { std.Malformed { .. } => c"" }
+        let p_c = std.ffi.CStr.from_str(preview_clean) catch { std.Malformed { .. } => c"" }
+        PillBackend.set_state(
+            phase_code,
+            off,
+            cur,
+            style_code,
+            state.rms_level.to_i32(),
+            state.elapsed_ms,
+            state.wpm,
+            state.bars,
+            bars_len,
+            m_c,
+            c_c,
+            k_c,
+            p_c,
+        )
+    }
+}
+
+/// Update the `∨` dropdown's Model Selection submenu (`*name` active, `---` separator).
+pub fn FloatingPill.set_models(pill: FloatingPill, entries: [str]) needs { PillBackend } {
+    if !pill.active {
+        return
+    }
+    let clean_items = Vec.with_capacity<str>(entries.len())
+    for item in entries {
+        clean_items.push(sanitize_c_text(item))
+    }
+    let joined = std.text.join(clean_items, "\n")
+    provide { std.mem.Arena } {
+        let list_c = std.ffi.CStr.from_str(joined) catch { std.Malformed { .. } => c"" }
+        PillBackend.set_models(list_c)
+    }
+}
+
+/// Pump one non-blocking GUI animation/event frame (~30 FPS) and return any user click or dropdown action.
+pub fn FloatingPill.step(pill: FloatingPill) -> PillAction needs { PillBackend } {
+    if !pill.active {
+        return .Quit
+    }
+    let has_cmd = PillBackend.step()
+    if has_cmd == 0i32 {
+        return .None
+    }
+    let buf = Vec.filled<u8>(160u64, 0u8)
+    let n = PillBackend.take_command(mut buf.view_of_mut())
+    if n <= 0i32 {
+        return .None
+    }
+    let take_len = std.num.min(n.to_u64(), buf.len())
+    let raw = std.text.from_utf8_lossy(buf[0..take_len])
+    parse_pill_command(raw)
+}
+
+/// Destroy the native floating pill window cleanly.
+pub fn FloatingPill.close(move pill: FloatingPill) needs { PillBackend } {
+    let FloatingPill { active } = move pill
+    if active {
+        PillBackend.close()
+    }
+}
+
+/// Thin C ABI surface for native Linux Wayland `org.freedesktop.portal.RemoteDesktop` cursor typing.
+pub extern service PortalBackend {
+    fn start_async(saved_token: std.ffi.CStr) -> i32 = "bv_portal_start_async"
+    fn poll() -> i32 = "bv_portal_poll"
+    fn take_token(mut buf: [u8]) -> i32 = "bv_portal_take_token"
+    fn type_utf8(utf8: std.ffi.CStr) -> i32 = "bv_portal_type_utf8"
+    fn send_paste(is_terminal: i32) -> i32 = "bv_portal_send_paste"
+    fn close() = "bv_portal_close"
+}
+
+/// Connection state of the Wayland RemoteDesktop cursor keyboard session.
+@derive(Copy, Eq, Show)
+pub enum PortalState {
+    Idle
+    Pending
+    Ready
+    Unavailable
+}
+
+/// Owned handle to a persistent Wayland RemoteDesktop keyboard typing session.
+pub linear struct PortalTyper {
+    priv started: bool
+}
+
+/// Begin or restart non-blocking Wayland RemoteDesktop keyboard authorization.
+pub fn PortalTyper.start(saved_token: str) -> PortalTyper needs { PortalBackend } {
+    let clean = sanitize_c_text(saved_token)
+    let rc = provide { std.mem.Arena } {
+        let tok_c = std.ffi.CStr.from_str(clean) catch { std.Malformed { .. } => c"" }
+        PortalBackend.start_async(tok_c)
+    }
+    PortalTyper { started: rc == 0i32 }
+}
+
+/// Construct an inactive `PortalTyper` handle (activates on demand via `authorize`).
+pub fn PortalTyper.inactive() -> PortalTyper {
+    PortalTyper { started: false }
+}
+
+/// Start or re-authorize the Wayland RemoteDesktop keyboard session on an existing handle.
+pub fn PortalTyper.authorize(mut p: PortalTyper, saved_token: str) -> bool needs { PortalBackend } {
+    let clean = sanitize_c_text(saved_token)
+    let rc = provide { std.mem.Arena } {
+        let tok_c = std.ffi.CStr.from_str(clean) catch { std.Malformed { .. } => c"" }
+        PortalBackend.start_async(tok_c)
+    }
+    p.started = rc == 0i32
+    p.started
+}
+
+/// Pump GLib D-Bus responses non-blockingly and return the current authorization state.
+pub fn PortalTyper.poll(p: PortalTyper) -> PortalState needs { PortalBackend } {
+    if !p.started {
+        return .Unavailable
+    }
+    let st = PortalBackend.poll()
+    if st == 2i32 { return .Ready }
+    if st == 1i32 { return .Pending }
+    if st == 0i32 { return .Idle }
+    .Unavailable
+}
+
+/// Retrieve any newly granted persistent `restore_token` from GNOME so future starts need zero dialog.
+pub fn PortalTyper.take_new_token(p: PortalTyper) -> Option<str> needs { PortalBackend } {
+    if !p.started {
+        return .None
+    }
+    let buf = Vec.filled<u8>(256u64, 0u8)
+    let n = PortalBackend.take_token(mut buf.view_of_mut())
+    if n <= 0i32 {
+        return .None
+    }
+    let take_len = std.num.min(n.to_u64(), buf.len())
+    let tok = std.text.from_utf8_lossy(buf[0..take_len]).trim()
+    if tok.is_empty() { return .None }
+    .Some(move tok)
+}
+
+/// Type UTF-8 text directly into the active cursor in any native Wayland or XWayland application.
+pub fn PortalTyper.type_text(p: PortalTyper, text: str) -> bool needs { PortalBackend } {
+    if !p.started || text.is_empty() {
+        return false
+    }
+    let clean = sanitize_c_text(text)
+    let rc = provide { std.mem.Arena } {
+        let txt_c = std.ffi.CStr.from_str(clean) catch { std.Malformed { .. } => c"" }
+        PortalBackend.type_utf8(txt_c)
+    }
+    rc == 0i32
+}
+
+/// Emit a single `Ctrl+V` (or `Ctrl+Shift+V` for terminals) paste chord over the Portal session.
+pub fn PortalTyper.send_paste(p: PortalTyper, is_terminal: bool) -> bool needs { PortalBackend } {
+    if !p.started {
+        return false
+    }
+    PortalBackend.send_paste(if is_terminal { 1i32 } else { 0i32 }) == 0i32
+}
+
+/// Disconnect an active ephemeral Portal session while keeping the linear handle reusable.
+pub fn PortalTyper.disconnect(mut p: PortalTyper) needs { PortalBackend } {
+    if p.started {
+        PortalBackend.close()
+        p.started = false
+    }
+}
+
+/// Cleanly close the Wayland RemoteDesktop session.
+pub fn PortalTyper.close(move p: PortalTyper) needs { PortalBackend } {
+    let PortalTyper { started } = move p
+    if started {
+        PortalBackend.close()
+    }
+}
+
+/// Thin C ABI surface for native Linux IBus Input Method Engine (`CommitText` + live `UpdatePreeditText`).
+pub extern service IbusBackend {
+    fn connect(addr: std.ffi.CStr) -> i32 = "bv_ibus_connect"
+    fn activate() -> i32 = "bv_ibus_activate"
+    fn is_focused() -> i32 = "bv_ibus_is_focused"
+    fn set_preedit(utf8: std.ffi.CStr) -> i32 = "bv_ibus_set_preedit"
+    fn commit_text(utf8: std.ffi.CStr) -> i32 = "bv_ibus_commit_text"
+    fn deactivate() -> i32 = "bv_ibus_deactivate"
+    fn poll() -> i32 = "bv_ibus_poll"
+    fn close() = "bv_ibus_close"
+}
+
+/// Owned handle to Bloody Voice's native GNOME/Wayland IBus Input Method Engine (zero popup, zero top-bar icon).
+pub linear struct IbusEngine {
+    priv connected: bool
+}
+
+pub fn IbusEngine.inactive() -> IbusEngine {
+    IbusEngine { connected: false }
+}
+
+pub fn IbusEngine.connect(addr: str) -> IbusEngine needs { IbusBackend } {
+    let clean = sanitize_c_text(addr)
+    let rc = provide { std.mem.Arena } {
+        let a_c = std.ffi.CStr.from_str(clean) catch { std.Malformed { .. } => c"" }
+        IbusBackend.connect(a_c)
+    }
+    IbusEngine { connected: rc == 0i32 }
+}
+
+pub fn IbusEngine.is_connected(e: IbusEngine) -> bool {
+    e.connected
+}
+
+pub fn IbusEngine.activate(e: IbusEngine) -> bool needs { IbusBackend } {
+    if !e.connected { return false }
+    IbusBackend.activate() == 0i32
+}
+
+pub fn IbusEngine.is_focused(e: IbusEngine) -> bool needs { IbusBackend } {
+    if !e.connected { return false }
+    IbusBackend.is_focused() != 0i32
+}
+
+pub fn IbusEngine.set_preedit(e: IbusEngine, utf8: str) -> bool needs { IbusBackend } {
+    if !e.connected { return false }
+    let clean = sanitize_c_text(utf8)
+    let rc = provide { std.mem.Arena } {
+        let s_c = std.ffi.CStr.from_str(clean) catch { std.Malformed { .. } => c"" }
+        IbusBackend.set_preedit(s_c)
+    }
+    rc == 0i32
+}
+
+pub fn IbusEngine.commit_text(e: IbusEngine, utf8: str) -> bool needs { IbusBackend } {
+    if !e.connected || utf8.is_empty() { return false }
+    let clean = sanitize_c_text(utf8)
+    let rc = provide { std.mem.Arena } {
+        let s_c = std.ffi.CStr.from_str(clean) catch { std.Malformed { .. } => c"" }
+        IbusBackend.commit_text(s_c)
+    }
+    rc == 0i32
+}
+
+pub fn IbusEngine.deactivate(e: IbusEngine) needs { IbusBackend } {
+    if e.connected {
+        let _ = IbusBackend.deactivate()
+    }
+}
+
+pub fn IbusEngine.poll(mut e: IbusEngine) -> bool needs { IbusBackend } {
+    if !e.connected { return false }
+    let st = IbusBackend.poll()
+    if st < 0i32 {
+        e.connected = false
+        return false
+    }
+    st == 1i32
+}
+
+pub fn IbusEngine.close(move e: IbusEngine) needs { IbusBackend } {
+    let IbusEngine { connected } = move e
+    if connected {
+        IbusBackend.close()
+    }
+}
+
+/// Thin C ABI surface for native Linux `/dev/uinput` virtual keyboard device setup & raw event writes.
+pub extern service UinputBackend {
+    fn open() -> i32 = "bv_uinput_open"
+    fn write_events(bytes: [u8]) -> i32 = "bv_uinput_write_events"
+    fn close() = "bv_uinput_close"
+}
+
+/// Owned handle to Bloody Voice's native `/dev/uinput` virtual keyboard (zero `ydotool`/`dotool` dependency).
+pub linear struct UinputKeyboard {
+    priv ready: bool
+}
+
+pub fn UinputKeyboard.try_open() -> UinputKeyboard needs { UinputBackend } {
+    UinputKeyboard { ready: UinputBackend.open() == 0i32 }
+}
+
+pub fn UinputKeyboard.is_ready(u: UinputKeyboard) -> bool {
+    u.ready
+}
+
+pub fn UinputKeyboard.write_events(u: UinputKeyboard, raw_events: [u8]) -> bool needs { UinputBackend } {
+    if !u.ready || raw_events.len() == 0u64 { return false }
+    UinputBackend.write_events(raw_events) == 0i32
+}
+
+pub fn UinputKeyboard.close(move u: UinputKeyboard) needs { UinputBackend } {
+    let UinputKeyboard { ready } = move u
+    if ready {
+        UinputBackend.close()
+    }
+}

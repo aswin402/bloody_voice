@@ -1,0 +1,15 @@
+Workspace {
+    toolchain: "0.0.24"
+    members: [
+        "pkg/voice_dsp"
+        "pkg/voice_core"
+        "pkg/voice_config"
+        "pkg/voice_net"
+        "pkg/voice_os"
+        "pkg/voice_tensor"
+        "pkg/voice_tok"
+        "pkg/voice_asr"
+        "pkg/voice_ui"
+        "app/bloody-voice"
+    ]
+}

@@ -1,0 +1,262 @@
+namespace voice_net
+
+/// Parse `{ "text": "..." }` from Groq Whisper / OpenAI Audio Transcriptions JSON.
+pub fn parse_whisper_json_text(body: str) -> str fails { voice_core.VoiceError } {
+    let val = std.json.Value.parse(body) catch {
+        e => fail .ParseError { detail: "invalid ASR JSON: $e" }
+    }
+    if val.get_view("text") is .Some(tv) {
+        if tv.as_str() is .Some(s) {
+            return s.trim()
+        }
+    }
+    fail .ParseError { detail: "missing 'text' field in ASR response" }
+}
+
+/// Parse `results.channels[0].alternatives[0].transcript` from Deepgram Nova-3 JSON.
+pub fn parse_deepgram_json_text(body: str) -> str fails { voice_core.VoiceError } {
+    let val = std.json.Value.parse(body) catch {
+        e => fail .ParseError { detail: "invalid Deepgram JSON: $e" }
+    }
+    let .Some(res) = val.get_view("results") else { fail .ParseError { detail: "missing results" } }
+    let .Some(chans) = res.get_view("channels") else { fail .ParseError { detail: "missing channels" } }
+    let .Some(ch0) = chans.at_view(0u64) else { fail .ParseError { detail: "empty channels" } }
+    let .Some(alts) = ch0.get_view("alternatives") else { fail .ParseError { detail: "missing alternatives" } }
+    let .Some(alt0) = alts.at_view(0u64) else { fail .ParseError { detail: "empty alternatives" } }
+    let .Some(tr) = alt0.get_view("transcript") else { fail .ParseError { detail: "missing transcript" } }
+    let .Some(text) = tr.as_str() else { fail .ParseError { detail: "transcript is not a string" } }
+    text.trim()
+}
+
+/// Parse `choices[0].message.content` from OpenAI-compatible Chat Completions (Groq / Cerebras / OpenAI / Ollama).
+pub fn parse_openai_chat_content(body: str) -> str fails { voice_core.VoiceError } {
+    let val = std.json.Value.parse(body) catch {
+        e => fail .ParseError { detail: "invalid LLM JSON: $e" }
+    }
+    let .Some(choices) = val.get_view("choices") else { fail .ParseError { detail: "missing choices" } }
+    let .Some(c0) = choices.at_view(0u64) else { fail .ParseError { detail: "empty choices" } }
+    let .Some(msg) = c0.get_view("message") else { fail .ParseError { detail: "missing message" } }
+    let .Some(content) = msg.get_view("content") else { fail .ParseError { detail: "missing content" } }
+    let .Some(text) = content.as_str() else { fail .ParseError { detail: "content is not a string" } }
+    strip_accidental_quotes(text.trim())
+}
+
+priv fn strip_accidental_quotes(s: str) -> str {
+    if s.len() >= 2u64 && s.starts_with("\"") && s.ends_with("\"") {
+        let b: [u8] = s
+        let out = std.bytes.Bytes.with_capacity(b.len() - 2u64)
+        out.push_bytes(b[1..(b.len() - 1u64)])
+        return std.bytes.Bytes.into_str(move out) ?? s.clone()
+    }
+    s.clone()
+}
+
+/// Build the strict zero-preamble system prompt for voice cleanup & Command Mode editing.
+pub fn build_cleanup_system_prompt(
+    ctx: voice_core.AppContext,
+    mode: voice_core.DictationMode,
+    vocab: [str],
+    custom_hint: str,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    if mode == .Command {
+        out.push_str("You are an inline voice text editor. Apply the user's spoken editing instruction to the SELECTED TEXT. Output ONLY the edited text with zero preamble, zero explanation, and no surrounding quotes.")
+    } else {
+        out.push_str("You are a real-time speech-to-text editor. Remove filler words (um, uh, like), resolve mid-sentence self-corrections and backtracking, fix punctuation and capitalization, and preserve the speaker's exact meaning. Output ONLY the cleaned text with zero commentary or quotes.")
+    }
+
+    match mode {
+        .Code => out.push_str(" Style: developer/coding. Preserve camelCase, snake_case, CLI commands, and @file tags.")
+        .Formal => out.push_str(" Style: clear, polished, professional prose.")
+        .Casual => out.push_str(" Style: concise, friendly, natural chat tone.")
+        .Command => {}
+        .Dictate => out.push_str(" Style: natural, ready-to-send writing.")
+        .Raw => {}
+    }
+
+    if !ctx.app_name.is_empty() {
+        out.push_str(" Active app: ")
+        out.push_str(ctx.app_name)
+        out.push_str(".")
+    }
+    if vocab.len() > 0u64 {
+        out.push_str(" Preferred spelling/jargon: ")
+        for i in 0..vocab.len() {
+            if i > 0u64 {
+                out.push_str(", ")
+            }
+            out.push_str(vocab[i])
+        }
+        out.push_str(".")
+    }
+    if !custom_hint.is_empty() {
+        out.push_str(" ")
+        out.push_str(custom_hint)
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+/// Build an OpenAI-compatible Chat Completions JSON request body using `std.json.Writer`.
+pub fn build_chat_request_json(model: str, system_prompt: str, user_content: str) -> str {
+    let w = std.json.Writer.with_capacity(512u64)
+    w.begin_object()
+    w.field_str("model", model)
+    w.field_f64("temperature", 0.0f64)
+    w.key("messages")
+    w.begin_array()
+
+    w.begin_object()
+    w.field_str("role", "system")
+    w.field_str("content", system_prompt)
+    w.end_object()
+
+    w.begin_object()
+    w.field_str("role", "user")
+    w.field_str("content", user_content)
+    w.end_object()
+
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+/// Transcribe 16 kHz mono PCM audio using Groq Whisper or OpenAI Whisper REST API.
+pub fn transcribe_whisper_compat(
+    endpoint_url: str,
+    api_key: str,
+    model: str,
+    samples_16k: [f32],
+    vocab: [str],
+    language: str,
+) -> str needs { HttpTransport } fails { voice_core.VoiceError } {
+    if api_key.trim().is_empty() {
+        fail .ProviderNotConfigured { provider: endpoint_url.clone() }
+    }
+    let wav = voice_dsp.encode_wav_pcm16(samples_16k, voice_dsp.TARGET_SAMPLE_RATE, 1u16)
+    let fields: Vec<FormField> = [
+        FormField { name: "model", value: model.clone() }
+        FormField { name: "response_format", value: "json" }
+    ]
+    if !language.is_empty() && language != "auto" {
+        fields.push(FormField { name: "language", value: language.clone() })
+    }
+    if vocab.len() > 0u64 {
+        let hint = std.bytes.Bytes.with_capacity(128u64)
+        for i in 0..vocab.len() {
+            if i > 0u64 { hint.push_str(", ") }
+            hint.push_str(vocab[i])
+        }
+        let prompt = std.bytes.Bytes.into_str(move hint) ?? ""
+        if !prompt.is_empty() {
+            fields.push(FormField { name: "prompt", value: prompt })
+        }
+    }
+    let resp = HttpTransport.post_multipart_wav(
+        endpoint_url,
+        "Bearer $api_key",
+        "file",
+        "utterance.wav",
+        wav,
+        fields,
+        30000u64,
+    )?
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail .ApiError { status: resp.status, detail: resp.body }
+    }
+    parse_whisper_json_text(resp.body)?
+}
+
+/// Transcribe 16 kHz mono PCM audio using Deepgram Nova-3 prerecorded low-latency REST API.
+pub fn transcribe_deepgram(
+    api_key: str,
+    model: str,
+    samples_16k: [f32],
+    language: str,
+) -> str needs { HttpTransport } fails { voice_core.VoiceError } {
+    if api_key.trim().is_empty() {
+        fail .ProviderNotConfigured { provider: "deepgram" }
+    }
+    let wav = voice_dsp.encode_wav_pcm16(samples_16k, voice_dsp.TARGET_SAMPLE_RATE, 1u16)
+    let lang_param = if language.is_empty() || language == "auto" { "detect_language=true" } else { "language=$language" }
+    let url = "https://api.deepgram.com/v1/listen?model=${model}&smart_format=true&${lang_param}"
+    let resp = HttpTransport.post_binary(url, "Token $api_key", "audio/wav", wav, 30000u64)?
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail .ApiError { status: resp.status, detail: resp.body }
+    }
+    parse_deepgram_json_text(resp.body)?
+}
+
+/// Endpoint credentials and model selector for an OpenAI-compatible Chat Completions API.
+@derive(Eq, Show)
+pub struct ChatEndpoint {
+    pub url: str
+    pub api_key: str
+    pub model: str
+}
+
+/// Run AI cleanup / Command Mode rewrite via any OpenAI-compatible Chat Completions API.
+pub fn clean_with_chat_api(
+    endpoint: ChatEndpoint,
+    raw: str,
+    ctx: voice_core.AppContext,
+    mode: voice_core.DictationMode,
+    vocab: [str],
+    custom_hint: str,
+) -> str needs { HttpTransport } fails { voice_core.VoiceError } {
+    let sys_prompt = build_cleanup_system_prompt(ctx, mode, vocab, custom_hint)
+    let user_msg = if mode == .Command && !ctx.selected_text.is_empty() {
+        "SELECTED TEXT:\n${ctx.selected_text}\n\nINSTRUCTION:\n${raw}"
+    } else {
+        raw.clone()
+    }
+    let payload = build_chat_request_json(endpoint.model, sys_prompt, user_msg)
+    let auth = if endpoint.api_key.is_empty() { "" } else { "Bearer ${endpoint.api_key}" }
+    let resp = HttpTransport.post_json(endpoint.url, auth, payload, 20000u64)?
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail .ApiError { status: resp.status, detail: resp.body }
+    }
+    parse_openai_chat_content(resp.body)?
+}
+
+/// Run local Ollama cleanup directly over pure-Blood TCP (`std.sys.Net`, zero curl/TLS needed).
+pub fn clean_with_ollama_local(
+    port: u16,
+    model: str,
+    raw: str,
+    ctx: voice_core.AppContext,
+    mode: voice_core.DictationMode,
+    vocab: [str],
+    custom_hint: str,
+) -> str needs { std.sys.Net } fails { voice_core.VoiceError } {
+    let sys_prompt = build_cleanup_system_prompt(ctx, mode, vocab, custom_hint)
+    let user_msg = if mode == .Command && !ctx.selected_text.is_empty() {
+        "SELECTED TEXT:\n${ctx.selected_text}\n\nINSTRUCTION:\n${raw}"
+    } else {
+        raw.clone()
+    }
+    let payload = build_chat_request_json(model, sys_prompt, user_msg)
+    let resp = post_json_localhost(port, "/v1/chat/completions", "", payload, 15000u64)?
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail .ApiError { status: resp.status, detail: resp.body }
+    }
+    parse_openai_chat_content(resp.body)?
+}
+
+/// Default endpoint URL for a named online ASR provider.
+pub fn asr_endpoint_for(provider: str) -> Option<str> {
+    let low = voice_core.ascii_lower(provider.trim())
+    if low == "groq" { return .Some("https://api.groq.com/openai/v1/audio/transcriptions") }
+    if low == "openai" { return .Some("https://api.openai.com/v1/audio/transcriptions") }
+    if low == "deepgram" { return .Some("https://api.deepgram.com/v1/listen") }
+    .None
+}
+
+/// Default endpoint URL for a named online LLM cleanup provider.
+pub fn llm_endpoint_for(provider: str) -> Option<str> {
+    let low = voice_core.ascii_lower(provider.trim())
+    if low == "groq" { return .Some("https://api.groq.com/openai/v1/chat/completions") }
+    if low == "cerebras" { return .Some("https://api.cerebras.ai/v1/chat/completions") }
+    if low == "fireworks" { return .Some("https://api.fireworks.ai/inference/v1/chat/completions") }
+    if low == "openai" { return .Some("https://api.openai.com/v1/chat/completions") }
+    .None
+}

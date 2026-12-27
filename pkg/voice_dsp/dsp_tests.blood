@@ -1,0 +1,152 @@
+namespace voice_dsp
+
+priv fn make_sine(freq_hz: f32, sample_rate: u32, count: u64, amp: f32) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(count)
+    let sr = sample_rate.to_f32()
+    for i in 0..count {
+        let phase = std.f32.TAU * freq_hz * i.to_f32() / sr
+        out.push(std.f32.sin(phase) * amp)
+    }
+    out
+}
+
+test "pcm i16le round-trip preserves waveform" {
+    let original = make_sine(440.0f32, TARGET_SAMPLE_RATE, 320u64, 0.75f32)
+    let raw = pcm_f32_to_i16le(original)
+    assert raw.len() == 640u64
+    let decoded = pcm_i16le_to_f32(raw)
+    assert decoded.len() == original.len()
+    for i in 0..original.len() {
+        let diff = std.f32.abs(original[i] - decoded[i])
+        assert diff < 0.0005f32
+    }
+}
+
+test "downmix and resample to 16k mono" {
+    // 48 kHz stereo -> 16 kHz mono should produce 1/3 as many frames.
+    let mono_48k = make_sine(500.0f32, 48000u32, 480u64, 0.5f32)
+    let stereo = Vec.with_capacity<f32>(960u64)
+    for i in 0..mono_48k.len() {
+        stereo.push(mono_48k[i])
+        stereo.push(mono_48k[i])
+    }
+    let down = downmix_to_mono(stereo, 2u16)
+    assert down.len() == 480u64
+    let resampled = resample_linear(down, 48000u32, 16000u32)
+    assert resampled.len() == 160u64
+    assert frame_rms(resampled) > 0.25f32
+}
+
+test "wav encode and decode round-trip" {
+    let tone = make_sine(880.0f32, TARGET_SAMPLE_RATE, 1600u64, 0.5f32)
+    let encoded = encode_wav_pcm16(tone, TARGET_SAMPLE_RATE, 1u16)
+    assert encoded.len() == 44u64 + 3200u64
+    let wav = decode_wav(encoded)?
+    assert wav.sample_rate == TARGET_SAMPLE_RATE
+    assert wav.channels == 1u16
+    assert wav.samples.len() == 1600u64
+    assert wav.duration_ms() == 100u64
+}
+
+test "wav decoder rejects malformed input" {
+    let res = try decode_wav(b"not a wav file at all, still short")
+    assert res.is_err()
+}
+
+test "whisper mode boosts quiet voice without clipping" {
+    let quiet = make_sine(300.0f32, TARGET_SAMPLE_RATE, 512u64, 0.02f32)
+    let before = frame_rms(quiet)
+    let frontend = AudioFrontend.new(FrontendConfig.whisper())
+    // Run a few frames so the smoothed AGC ramps up.
+    let after = 0.0f32
+    for _ in 0..8 {
+        let frame = quiet.clone()
+        after = frontend.process_in_place(mut frame.view_of_mut())
+    }
+    assert after > before * 3.0f32
+    assert after < 0.99f32
+}
+
+test "vad detects speech onset, pre-roll, and hangover end" {
+    let cfg = VadConfig {
+        onset_frames: 2u32
+        hangover_frames: 3u32
+        pre_roll_samples: 640u64
+        ..VadConfig.default()
+    }
+    let vad = Vad.new(cfg)
+    let silence = Vec.filled<f32>(320u64, 0.0f32)
+    let speech = make_sine(250.0f32, TARGET_SAMPLE_RATE, 320u64, 0.25f32)
+
+    assert vad.process_frame(silence) == .Silence
+    assert vad.process_frame(speech) == .Silence
+    assert vad.process_frame(speech) == .SpeechStart
+    let pre = vad.take_pre_roll()
+    assert pre.len() == 640u64
+    assert vad.process_frame(speech) == .Speaking
+    assert vad.process_frame(silence) == .Speaking
+    assert vad.process_frame(silence) == .Speaking
+    assert vad.process_frame(silence) == .SpeechEnd
+}
+
+test "vad rejects monotonic hardware dc ramp while accepting voiced speech" {
+    let vad = Vad.new(VadConfig.default())
+    let ramp = Vec.with_capacity<f32>(320u64)
+    for i in 0..320u64 {
+        ramp.push(0.5f32 - 0.0005f32 * i.to_f32())
+    }
+    for _ in 0..10 {
+        assert vad.process_frame(ramp) == .Silence
+    }
+    let norm = normalize_utterance(make_sine(300.0f32, TARGET_SAMPLE_RATE, 1600u64, 0.02f32))
+    assert frame_rms(norm) > 0.08f32
+}
+
+test "radix2 fft identifies peak sine frequency bin" {
+    // 512 samples at 16 kHz -> bin spacing = 31.25 Hz; bin 16 = 500 Hz.
+    let sig = make_sine(500.0f32, TARGET_SAMPLE_RATE, 512u64, 1.0f32)
+    let win = hann_window(512u64)
+    let windowed = Vec.with_capacity<f32>(512u64)
+    for i in 0..512u64 {
+        windowed.push(sig[i] * win[i])
+    }
+    let spec = power_spectrum(windowed)?
+    assert spec.len() == 257u64
+    let best_bin = 0u64
+    let best_val = -1.0f32
+    for k in 0..spec.len() {
+        if spec[k] > best_val {
+            best_val = spec[k]
+            best_bin = k
+        }
+    }
+    assert best_bin == 16u64
+    let mel = hz_to_mel(1000.0f32)
+    assert std.f32.abs(mel_to_hz(mel) - 1000.0f32) < 0.05f32
+}
+
+test "audio ring keeps latest chronological samples" {
+    let ring = AudioRing.with_capacity(4u64)
+    ring.push_slice([1.0f32, 2.0f32, 3.0f32])
+    ring.push_slice([4.0f32, 5.0f32, 6.0f32])
+    let v = ring.to_vec()
+    assert v.len() == 4u64
+    assert v[0] == 3.0f32
+    assert v[3] == 6.0f32
+}
+
+test "voice_spectrum_7 stays silent on room noise and tracks live speech frequencies" {
+    let quiet = make_sine(250.0f32, TARGET_SAMPLE_RATE, 320u64, 0.002f32)
+    let silent_bars = voice_spectrum_7(quiet, 0.005f32)
+    assert silent_bars.len() == 7u64
+    for b in silent_bars {
+        assert b == 0u8
+    }
+
+    let vocal = make_sine(280.0f32, TARGET_SAMPLE_RATE, 320u64, 0.25f32)
+    let live_bars = voice_spectrum_7(vocal, 0.005f32)
+    assert live_bars.len() == 7u64
+    assert live_bars[3] >= 60u8
+    assert live_bars[0] == live_bars[6]
+    assert live_bars[2] == live_bars[4]
+}

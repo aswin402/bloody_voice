@@ -1,0 +1,217 @@
+namespace voice_os
+
+pub const EV_SYN: u16 = 0u16
+pub const SYN_REPORT: u16 = 0u16
+
+// Standard Linux evdev keycodes (US QWERTY layout) for pure-Blood `/dev/uinput` event synthesis.
+pub const KEY_1: u16 = 2u16
+pub const KEY_2: u16 = 3u16
+pub const KEY_3: u16 = 4u16
+pub const KEY_4: u16 = 5u16
+pub const KEY_5: u16 = 6u16
+pub const KEY_6: u16 = 7u16
+pub const KEY_7: u16 = 8u16
+pub const KEY_8: u16 = 9u16
+pub const KEY_9: u16 = 10u16
+pub const KEY_0: u16 = 11u16
+pub const KEY_MINUS: u16 = 12u16
+pub const KEY_EQUAL: u16 = 13u16
+pub const KEY_TAB: u16 = 15u16
+pub const KEY_Q: u16 = 16u16
+pub const KEY_W: u16 = 17u16
+pub const KEY_E: u16 = 18u16
+pub const KEY_R: u16 = 19u16
+pub const KEY_T: u16 = 20u16
+pub const KEY_Y: u16 = 21u16
+pub const KEY_U: u16 = 22u16
+pub const KEY_I: u16 = 23u16
+pub const KEY_O: u16 = 24u16
+pub const KEY_P: u16 = 25u16
+pub const KEY_LEFTBRACE: u16 = 26u16
+pub const KEY_RIGHTBRACE: u16 = 27u16
+pub const KEY_ENTER: u16 = 28u16
+pub const KEY_LEFTCTRL: u16 = 29u16
+pub const KEY_A: u16 = 30u16
+pub const KEY_S: u16 = 31u16
+pub const KEY_D: u16 = 32u16
+pub const KEY_F: u16 = 33u16
+pub const KEY_G: u16 = 34u16
+pub const KEY_H: u16 = 35u16
+pub const KEY_J: u16 = 36u16
+pub const KEY_K: u16 = 37u16
+pub const KEY_L: u16 = 38u16
+pub const KEY_SEMICOLON: u16 = 39u16
+pub const KEY_APOSTROPHE: u16 = 40u16
+pub const KEY_GRAVE: u16 = 41u16
+pub const KEY_LEFTSHIFT: u16 = 42u16
+pub const KEY_BACKSLASH: u16 = 43u16
+pub const KEY_Z: u16 = 44u16
+pub const KEY_X: u16 = 45u16
+pub const KEY_C: u16 = 46u16
+pub const KEY_V: u16 = 47u16
+pub const KEY_B: u16 = 48u16
+pub const KEY_N: u16 = 49u16
+pub const KEY_M: u16 = 50u16
+pub const KEY_COMMA: u16 = 51u16
+pub const KEY_DOT: u16 = 52u16
+pub const KEY_SLASH: u16 = 53u16
+
+/// Keystroke mapping result: Linux evdev keycode + whether Left Shift must be held.
+@derive(Copy, Eq, Show)
+pub struct KeyStroke {
+    pub code: u16
+    pub shift: bool
+}
+
+/// Map a printable ASCII byte (plus `\n` and `\t`) to a Linux evdev keycode + Shift modifier.
+pub fn ascii_to_evdev(ch: u8) -> Option<KeyStroke> {
+    if ch == ' ' { return .Some(KeyStroke { code: KEY_SPACE, shift: false }) }
+    if ch == '\n' || ch == '\r' { return .Some(KeyStroke { code: KEY_ENTER, shift: false }) }
+    if ch == '\t' { return .Some(KeyStroke { code: KEY_TAB, shift: false }) }
+
+    let shift = ch >= 'A' && ch <= 'Z'
+    let low = if shift { ch + 32u8 } else { ch }
+    if low == 'a' { return .Some(KeyStroke { code: KEY_A, shift }) }
+    if low == 'b' { return .Some(KeyStroke { code: KEY_B, shift }) }
+    if low == 'c' { return .Some(KeyStroke { code: KEY_C, shift }) }
+    if low == 'd' { return .Some(KeyStroke { code: KEY_D, shift }) }
+    if low == 'e' { return .Some(KeyStroke { code: KEY_E, shift }) }
+    if low == 'f' { return .Some(KeyStroke { code: KEY_F, shift }) }
+    if low == 'g' { return .Some(KeyStroke { code: KEY_G, shift }) }
+    if low == 'h' { return .Some(KeyStroke { code: KEY_H, shift }) }
+    if low == 'i' { return .Some(KeyStroke { code: KEY_I, shift }) }
+    if low == 'j' { return .Some(KeyStroke { code: KEY_J, shift }) }
+    if low == 'k' { return .Some(KeyStroke { code: KEY_K, shift }) }
+    if low == 'l' { return .Some(KeyStroke { code: KEY_L, shift }) }
+    if low == 'm' { return .Some(KeyStroke { code: KEY_M, shift }) }
+    if low == 'n' { return .Some(KeyStroke { code: KEY_N, shift }) }
+    if low == 'o' { return .Some(KeyStroke { code: KEY_O, shift }) }
+    if low == 'p' { return .Some(KeyStroke { code: KEY_P, shift }) }
+    if low == 'q' { return .Some(KeyStroke { code: KEY_Q, shift }) }
+    if low == 'r' { return .Some(KeyStroke { code: KEY_R, shift }) }
+    if low == 's' { return .Some(KeyStroke { code: KEY_S, shift }) }
+    if low == 't' { return .Some(KeyStroke { code: KEY_T, shift }) }
+    if low == 'u' { return .Some(KeyStroke { code: KEY_U, shift }) }
+    if low == 'v' { return .Some(KeyStroke { code: KEY_V, shift }) }
+    if low == 'w' { return .Some(KeyStroke { code: KEY_W, shift }) }
+    if low == 'x' { return .Some(KeyStroke { code: KEY_X, shift }) }
+    if low == 'y' { return .Some(KeyStroke { code: KEY_Y, shift }) }
+    if low == 'z' { return .Some(KeyStroke { code: KEY_Z, shift }) }
+
+    if ch == '1' { return .Some(KeyStroke { code: KEY_1, shift: false }) }
+    if ch == '2' { return .Some(KeyStroke { code: KEY_2, shift: false }) }
+    if ch == '3' { return .Some(KeyStroke { code: KEY_3, shift: false }) }
+    if ch == '4' { return .Some(KeyStroke { code: KEY_4, shift: false }) }
+    if ch == '5' { return .Some(KeyStroke { code: KEY_5, shift: false }) }
+    if ch == '6' { return .Some(KeyStroke { code: KEY_6, shift: false }) }
+    if ch == '7' { return .Some(KeyStroke { code: KEY_7, shift: false }) }
+    if ch == '8' { return .Some(KeyStroke { code: KEY_8, shift: false }) }
+    if ch == '9' { return .Some(KeyStroke { code: KEY_9, shift: false }) }
+    if ch == '0' { return .Some(KeyStroke { code: KEY_0, shift: false }) }
+
+    if ch == '!' { return .Some(KeyStroke { code: KEY_1, shift: true }) }
+    if ch == '@' { return .Some(KeyStroke { code: KEY_2, shift: true }) }
+    if ch == '#' { return .Some(KeyStroke { code: KEY_3, shift: true }) }
+    if ch == '$' { return .Some(KeyStroke { code: KEY_4, shift: true }) }
+    if ch == '%' { return .Some(KeyStroke { code: KEY_5, shift: true }) }
+    if ch == '^' { return .Some(KeyStroke { code: KEY_6, shift: true }) }
+    if ch == '&' { return .Some(KeyStroke { code: KEY_7, shift: true }) }
+    if ch == '*' { return .Some(KeyStroke { code: KEY_8, shift: true }) }
+    if ch == '(' { return .Some(KeyStroke { code: KEY_9, shift: true }) }
+    if ch == ')' { return .Some(KeyStroke { code: KEY_0, shift: true }) }
+
+    if ch == '-' { return .Some(KeyStroke { code: KEY_MINUS, shift: false }) }
+    if ch == '_' { return .Some(KeyStroke { code: KEY_MINUS, shift: true }) }
+    if ch == '=' { return .Some(KeyStroke { code: KEY_EQUAL, shift: false }) }
+    if ch == '+' { return .Some(KeyStroke { code: KEY_EQUAL, shift: true }) }
+    if ch == '[' { return .Some(KeyStroke { code: KEY_LEFTBRACE, shift: false }) }
+    if ch == '{' { return .Some(KeyStroke { code: KEY_LEFTBRACE, shift: true }) }
+    if ch == ']' { return .Some(KeyStroke { code: KEY_RIGHTBRACE, shift: false }) }
+    if ch == '}' { return .Some(KeyStroke { code: KEY_RIGHTBRACE, shift: true }) }
+    if ch == ';' { return .Some(KeyStroke { code: KEY_SEMICOLON, shift: false }) }
+    if ch == ':' { return .Some(KeyStroke { code: KEY_SEMICOLON, shift: true }) }
+    if ch == '\'' { return .Some(KeyStroke { code: KEY_APOSTROPHE, shift: false }) }
+    if ch == '"' { return .Some(KeyStroke { code: KEY_APOSTROPHE, shift: true }) }
+    if ch == '`' { return .Some(KeyStroke { code: KEY_GRAVE, shift: false }) }
+    if ch == '~' { return .Some(KeyStroke { code: KEY_GRAVE, shift: true }) }
+    if ch == '\\' { return .Some(KeyStroke { code: KEY_BACKSLASH, shift: false }) }
+    if ch == '|' { return .Some(KeyStroke { code: KEY_BACKSLASH, shift: true }) }
+    if ch == ',' { return .Some(KeyStroke { code: KEY_COMMA, shift: false }) }
+    if ch == '<' { return .Some(KeyStroke { code: KEY_COMMA, shift: true }) }
+    if ch == '.' { return .Some(KeyStroke { code: KEY_DOT, shift: false }) }
+    if ch == '>' { return .Some(KeyStroke { code: KEY_DOT, shift: true }) }
+    if ch == '/' { return .Some(KeyStroke { code: KEY_SLASH, shift: false }) }
+    if ch == '?' { return .Some(KeyStroke { code: KEY_SLASH, shift: true }) }
+    .None
+}
+
+/// True when every byte in `text` maps cleanly to a US-QWERTY evdev keystroke (no non-ASCII/emoji).
+pub fn is_pure_evdev_ascii(text: str) -> bool {
+    let b: [u8] = text
+    for i in 0..b.len() {
+        if ascii_to_evdev(b[i]).is_none() {
+            return false
+        }
+    }
+    true
+}
+
+priv fn push_input_ev(mut out: std.bytes.Bytes, ev_type: u16, code: u16, value: i32) {
+    let ev = InputEvent { sec: 0i64, usec: 0i64, ev_type, code, value }
+    let encoded = encode_input_event_64(ev)
+    out.push_bytes(encoded)
+}
+
+/// Encode a single keystroke (with optional Shift) + `SYN_REPORT` frames into raw 24-byte Linux `input_event` bytes.
+pub fn encode_keystroke_events(ks: KeyStroke) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(INPUT_EVENT_SIZE_64 * 8u64)
+    if ks.shift {
+        push_input_ev(mut out, EV_KEY, KEY_LEFTSHIFT, KEY_VALUE_DOWN)
+        push_input_ev(mut out, EV_SYN, SYN_REPORT, 0i32)
+    }
+    push_input_ev(mut out, EV_KEY, ks.code, KEY_VALUE_DOWN)
+    push_input_ev(mut out, EV_SYN, SYN_REPORT, 0i32)
+    push_input_ev(mut out, EV_KEY, ks.code, KEY_VALUE_UP)
+    push_input_ev(mut out, EV_SYN, SYN_REPORT, 0i32)
+    if ks.shift {
+        push_input_ev(mut out, EV_KEY, KEY_LEFTSHIFT, KEY_VALUE_UP)
+        push_input_ev(mut out, EV_SYN, SYN_REPORT, 0i32)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encode a `Ctrl+V` (or `Ctrl+Shift+V` for terminals) paste chord into raw 24-byte Linux `input_event` bytes.
+pub fn encode_paste_chord_events(is_terminal: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(INPUT_EVENT_SIZE_64 * 12u64)
+    push_input_ev(mut out, EV_KEY, KEY_LEFTCTRL, KEY_VALUE_DOWN)
+    push_input_ev(mut out, EV_SYN, SYN_REPORT, 0i32)
+    if is_terminal {
+        push_input_ev(mut out, EV_KEY, KEY_LEFTSHIFT, KEY_VALUE_DOWN)
+        push_input_ev(mut out, EV_SYN, SYN_REPORT, 0i32)
+    }
+    push_input_ev(mut out, EV_KEY, KEY_V, KEY_VALUE_DOWN)
+    push_input_ev(mut out, EV_SYN, SYN_REPORT, 0i32)
+    push_input_ev(mut out, EV_KEY, KEY_V, KEY_VALUE_UP)
+    push_input_ev(mut out, EV_SYN, SYN_REPORT, 0i32)
+    if is_terminal {
+        push_input_ev(mut out, EV_KEY, KEY_LEFTSHIFT, KEY_VALUE_UP)
+        push_input_ev(mut out, EV_SYN, SYN_REPORT, 0i32)
+    }
+    push_input_ev(mut out, EV_KEY, KEY_LEFTCTRL, KEY_VALUE_UP)
+    push_input_ev(mut out, EV_SYN, SYN_REPORT, 0i32)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Heuristic check for Linux terminal emulators that expect `Ctrl+Shift+V` instead of `Ctrl+V`.
+pub fn is_terminal_app(app_name: str) -> bool {
+    let low = voice_core.ascii_lower(app_name.trim())
+    if low.is_empty() {
+        return false
+    }
+    low.contains("terminal") || low.contains("alacritty") || low.contains("kitty") || low.contains("wezterm") || low.contains("ghostty") || low.contains("konsole") || low.contains("foot") || low.contains("tilix") || low.contains("xterm") || low.contains("ptyxis")
+}
+
+/// Human-readable one-time Linux udev setup guide for zero-popup kernel `/dev/uinput` typing.
+pub fn uinput_setup_guide() -> str {
+    "One-time setup for zero-popup universal Linux `/dev/uinput` typing (no ydotool needed):\n  sudo usermod -aG input $$USER\n  echo 'KERNEL==\"uinput\", GROUP=\"input\", MODE=\"0660\", OPTIONS+=\"static_node=uinput\"' | sudo tee /etc/udev/rules.d/99-bloody-voice-uinput.rules\n  sudo udevadm control --reload-rules && sudo udevadm trigger /dev/uinput\nThen log out and back in; Bloody Voice will detect `/dev/uinput` automatically."
+}

@@ -1,0 +1,231 @@
+namespace voice_tensor
+
+/// Metadata entry for one tensor inside a Hugging Face `.safetensors` archive.
+@derive(Eq, Show)
+pub struct SafeTensorMeta {
+    pub name: str
+    pub dtype: DType
+    pub shape: Vec<u64>
+    pub data_start: u64
+    pub data_end: u64
+}
+
+/// Pure-Blood Hugging Face `.safetensors` file container.
+pub struct SafeTensors {
+    priv bytes: Vec<u8>
+    priv data_base: u64
+    priv entries: Map<str, SafeTensorMeta>
+}
+
+priv fn parse_safetensors_dtype(s: str) -> DType fails { TensorError } {
+    if s == "F32" { return .F32 }
+    if s == "F16" { return .F16 }
+    if s == "BF16" { return .BF16 }
+    if s == "I8" { return .I8 }
+    if s == "U8" { return .U8 }
+    fail .UnsupportedDType { dtype: s.clone() }
+}
+
+/// Parse an owned `.safetensors` byte buffer (8-byte LE header len + JSON header + raw tensor payload).
+pub fn SafeTensors.from_bytes(move bytes: Vec<u8>) -> SafeTensors fails { TensorError } {
+    if bytes.len() < 8u64 {
+        fail .MalformedFormat { detail: "safetensors file shorter than 8 bytes" }
+    }
+    let r = std.bytes.Reader.new(bytes)
+    let .Some(header_len) = r.u64_le() else { fail .MalformedFormat { detail: "missing safetensors header len" } }
+    if 8u64 + header_len > bytes.len() {
+        fail .MalformedFormat { detail: "safetensors header len ($header_len) exceeds file size (${bytes.len()})" }
+    }
+    let header_slice = bytes.view_of()[8u64..(8u64 + header_len)]
+    let root = std.json.Value.parse_bytes(header_slice) catch {
+        e => fail .MalformedFormat { detail: "invalid safetensors JSON header: $e" }
+    }
+
+    let entries: Map<str, SafeTensorMeta> = Map.new()
+    let data_base = 8u64 + header_len
+    let payload_len = bytes.len() - data_base
+
+    match root {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let name = keys[i]
+                if name == "__metadata__" {
+                    continue
+                }
+                let entry_val = values[i]
+                let .Some(dt_v) = entry_val.get_view("dtype") else {
+                    fail .MalformedFormat { detail: "tensor '$name' missing dtype" }
+                }
+                let .Some(dt_s) = dt_v.as_str() else {
+                    fail .MalformedFormat { detail: "tensor '$name' dtype not string" }
+                }
+                let dtype = parse_safetensors_dtype(dt_s)?
+
+                let .Some(shape_v) = entry_val.get_view("shape") else {
+                    fail .MalformedFormat { detail: "tensor '$name' missing shape" }
+                }
+                let shape: Vec<u64> = []
+                for d_idx in 0..shape_v.len() {
+                    if shape_v.at_view(d_idx) is .Some(dv) {
+                        let .Some(dim) = dv.as_u64() else {
+                            fail .MalformedFormat { detail: "tensor '$name' invalid dim" }
+                        }
+                        shape.push(dim)
+                    }
+                }
+
+                let .Some(off_v) = entry_val.get_view("data_offsets") else {
+                    fail .MalformedFormat { detail: "tensor '$name' missing data_offsets" }
+                }
+                let .Some(s_v) = off_v.at_view(0u64) else { fail .MalformedFormat { detail: "missing offset[0]" } }
+                let .Some(e_v) = off_v.at_view(1u64) else { fail .MalformedFormat { detail: "missing offset[1]" } }
+                let .Some(data_start) = s_v.as_u64() else { fail .MalformedFormat { detail: "invalid offset[0]" } }
+                let .Some(data_end) = e_v.as_u64() else { fail .MalformedFormat { detail: "invalid offset[1]" } }
+                if data_end < data_start || data_end > payload_len {
+                    fail .MalformedFormat { detail: "tensor '$name' offsets [$data_start, $data_end] out of bounds ($payload_len)" }
+                }
+
+                entries.insert(name.clone(), SafeTensorMeta {
+                    name: name.clone()
+                    dtype
+                    shape
+                    data_start
+                    data_end
+                })
+            }
+        }
+        _ => fail .MalformedFormat { detail: "safetensors header must be a JSON object" }
+    }
+
+    SafeTensors { bytes, data_base, entries }
+}
+
+/// Load a `.safetensors` file directly from disk (or `MemFs` in tests).
+pub fn SafeTensors.load_file(path: str) -> SafeTensors needs { std.sys.Fs } fails { TensorError } {
+    let raw = std.sys.Fs.read(path) catch {
+        e => fail .IoFailed { detail: "failed reading safetensors '$path': $e" }
+    }
+    SafeTensors.from_bytes(move raw)?
+}
+
+pub fn SafeTensors.contains(st: SafeTensors, name: str) -> bool {
+    st.entries.contains(name)
+}
+
+pub fn SafeTensors.tensor_count(st: SafeTensors) -> u64 {
+    st.entries.len()
+}
+
+pub fn SafeTensors.meta(st: SafeTensors, name: str) -> Option<SafeTensorMeta> {
+    st.entries.lookup(name)
+}
+
+/// Read and decode a named tensor into dense `Tensor` (f32), automatically handling F32/F16/BF16.
+pub fn SafeTensors.get_tensor_f32(st: SafeTensors, name: str) -> Tensor fails { TensorError } {
+    let .Some(meta) = st.entries.get_view(name) else {
+        fail .MissingTensor { name: name.clone() }
+    }
+    let abs_start = st.data_base + meta.data_start
+    let abs_end = st.data_base + meta.data_end
+    let slice = st.bytes.view_of()[abs_start..abs_end]
+    let numel = shape_numel(meta.shape)
+    let data = decode_bytes_to_f32(slice, meta.dtype, numel)?
+    Tensor {
+        shape: meta.shape.clone()
+        data
+    }
+}
+
+/// Read a 1D vector tensor into `Vec<f32>`.
+pub fn SafeTensors.get_vec_f32(st: SafeTensors, name: str) -> Vec<f32> fails { TensorError } {
+    let t = st.get_tensor_f32(name)?
+    t.data
+}
+
+/// Read a 2D tensor `[rows, cols]` as a `WeightMatrix`, optionally quantizing on load to `Q8_0` SIMD.
+pub fn SafeTensors.get_weight_matrix(st: SafeTensors, name: str, quantize_q8: bool) -> WeightMatrix fails { TensorError } {
+    let t = st.get_tensor_f32(name)?
+    if t.shape.len() != 2u64 {
+        fail .ShapeMismatch { detail: "tensor '$name' expected 2D weight, got rank ${t.shape.len()}" }
+    }
+    let rows = t.shape[0]
+    let cols = t.shape[1]
+    if quantize_q8 {
+        WeightMatrix.from_f32_quantized_q8_0(rows, cols, t.data)?
+    } else {
+        WeightMatrix.from_f32(rows, cols, move t.data)?
+    }
+}
+
+/// Named tensor input for encoding a valid Hugging Face `.safetensors` binary archive.
+pub struct SafeTensorSpec {
+    pub name: str
+    pub dtype: DType
+    pub shape: Vec<u64>
+    pub data_f32: Vec<f32>
+}
+
+priv fn dtype_to_safetensors_str(dt: DType) -> str {
+    match dt {
+        .F32 => "F32"
+        .F16 => "F16"
+        .BF16 => "BF16"
+        .I8 => "I8"
+        .U8 => "U8"
+        _ => "F32"
+    }
+}
+
+/// Serialize named tensors into standard Hugging Face `.safetensors` format (F32, F16, or BF16).
+pub fn encode_safetensors(specs: [SafeTensorSpec]) -> Vec<u8> {
+    let payload = std.bytes.Bytes.new()
+    let header_w = std.json.Writer.new()
+    header_w.begin_object()
+
+    for spec in specs {
+        let start = payload.len()
+        match spec.dtype {
+            .F16 => {
+                for x in spec.data_f32 {
+                    payload.push_u16_le(f32_to_f16_bits(x))
+                }
+            }
+            .BF16 => {
+                for x in spec.data_f32 {
+                    payload.push_u16_le(f32_to_bf16_bits(x))
+                }
+            }
+            _ => {
+                for x in spec.data_f32 {
+                    payload.push_u32_le(std.f32.to_bits(x))
+                }
+            }
+        }
+        let end = payload.len()
+
+        header_w.key(spec.name)
+        header_w.begin_object()
+        header_w.field_str("dtype", dtype_to_safetensors_str(spec.dtype))
+        header_w.key("shape")
+        header_w.begin_array()
+        for d in spec.shape {
+            header_w.u64(d)
+        }
+        header_w.end_array()
+        header_w.key("data_offsets")
+        header_w.begin_array()
+        header_w.u64(start)
+        header_w.u64(end)
+        header_w.end_array()
+        header_w.end_object()
+    }
+
+    header_w.end_object()
+    let header_bytes = header_w.finish_bytes()
+
+    let out = std.bytes.Bytes.with_capacity(8u64 + header_bytes.len() + payload.len())
+    out.push_u64_le(header_bytes.len())
+    out.push_bytes(header_bytes.view_of())
+    out.push_bytes(payload.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}

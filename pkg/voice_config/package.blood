@@ -1,0 +1,8 @@
+Package {
+    name: "voice_config"
+    version: "0.0.1"
+    caps: [.Fs, .Env, .Clock]
+    deps: [
+        Dep { name: "voice_core", caps: [] }
+    ]
+}

@@ -1,0 +1,8 @@
+Package {
+    name: "voice_core"
+    version: "0.0.1"
+    caps: []
+    deps: [
+        Dep { name: "voice_dsp", caps: [] }
+    ]
+}

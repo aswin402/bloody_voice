@@ -1,0 +1,179 @@
+namespace voice_dsp
+
+/// Complex single-precision value used by the pure-Blood Radix-2 FFT.
+@derive(Copy)
+pub struct Complex {
+    pub re: f32
+    pub im: f32
+}
+
+pub fn Complex.new(re: f32, im: f32) -> Complex {
+    Complex { re, im }
+}
+
+pub fn Complex.mag_sq(c: Complex) -> f32 {
+    c.re * c.re + c.im * c.im
+}
+
+/// Generate a periodic Hann window of length `n` (standard STFT window for speech models).
+pub fn hann_window(n: u64) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(n)
+    if n == 0u64 {
+        return out
+    }
+    let denom = n.to_f32()
+    for i in 0..n {
+        let angle = (std.f32.TAU * i.to_f32()) / denom
+        out.push(0.5f32 * (1.0f32 - std.f32.cos(angle)))
+    }
+    out
+}
+
+priv fn is_power_of_two(n: u64) -> bool {
+    n > 0u64 && (n & (n - 1u64)) == 0u64
+}
+
+/// In-place iterative Cooley-Tukey Radix-2 FFT. Requires `data.len()` to be a power of 2.
+pub fn fft_radix2_in_place(mut data: [Complex]) fails { std.Malformed } {
+    let n = data.len()
+    if !is_power_of_two(n) {
+        fail std.Malformed { at: n }
+    }
+    if n <= 1u64 {
+        return
+    }
+
+    // Bit-reversal permutation.
+    let j = 0u64
+    for i in 1..n {
+        let bit = n >> 1u64
+        while (j & bit) != 0u64 {
+            j = j ^ bit
+            bit = bit >> 1u64
+        }
+        j = j ^ bit
+        if i < j {
+            let tmp = data[i]
+            data[i] = data[j]
+            data[j] = tmp
+        }
+    }
+
+    // Butterfly stages.
+    let len = 2u64
+    while len <= n {
+        let half = len >> 1u64
+        let angle_step = -std.f32.TAU / len.to_f32()
+        let start = 0u64
+        while start < n {
+            for k in 0..half {
+                let angle = angle_step * k.to_f32()
+                let (s, c) = std.f32.sin_cos(angle)
+                let u = data[start + k]
+                let v = data[start + k + half]
+                let tr = v.re * c - v.im * s
+                let ti = v.re * s + v.im * c
+                data[start + k] = Complex { re: u.re + tr, im: u.im + ti }
+                data[start + k + half] = Complex { re: u.re - tr, im: u.im - ti }
+            }
+            start = start + len
+        }
+        len = len << 1u64
+    }
+}
+
+/// Compute single-sided power spectrum (n/2 + 1 bins) of a real-valued power-of-2 frame.
+pub fn power_spectrum(frame: [f32]) -> Vec<f32> fails { std.Malformed } {
+    let n = frame.len()
+    if !is_power_of_two(n) {
+        fail std.Malformed { at: n }
+    }
+    let buf = Vec.with_capacity<Complex>(n)
+    for i in 0..n {
+        buf.push(Complex.new(frame[i], 0.0f32))
+    }
+    fft_radix2_in_place(mut buf.view_of_mut())?
+    let bins = n / 2u64 + 1u64
+    let out = Vec.with_capacity<f32>(bins)
+    for k in 0..bins {
+        out.push(buf[k].mag_sq())
+    }
+    out
+}
+
+/// Convert frequency in Hz to HTK Mel scale.
+pub fn hz_to_mel(hz: f32) -> f32 {
+    2595.0f32 * std.f32.log10(1.0f32 + hz / 700.0f32)
+}
+
+/// Convert HTK Mel value back to Hz.
+pub fn mel_to_hz(mel: f32) -> f32 {
+    700.0f32 * (std.f32.pow(10.0f32, mel / 2595.0f32) - 1.0f32)
+}
+
+/// Compute a noise-gated 0..100 live voice loudness level directly from a mic frame.
+pub fn voice_level_0_100(rms: f32, noise_floor: f32) -> u8 {
+    let gate = std.num.max(0.0045f32, noise_floor * 1.55f32)
+    if rms <= gate {
+        return 0u8
+    }
+    let ratio = rms / gate
+    let db_above = 20.0f32 * std.f32.log10(ratio)
+    let norm = std.f32.clamp(db_above / 28.0f32, 0.0f32, 1.0f32)
+    std.f32.round(norm * 100.0f32).to_u8()
+}
+
+priv fn band_to_0_100(spec: [f32], lo: u64, hi: u64, gate_sq: f32, overall: f32) -> u8 {
+    let end = std.num.min(hi, spec.len())
+    if end <= lo {
+        return 0u8
+    }
+    let sum = 0.0f32
+    for i in lo..end {
+        sum += spec[i]
+    }
+    let mean_p = sum / (end - lo).to_f32()
+    let ref_p = std.num.max(0.0001f32, gate_sq * 1800.0f32)
+    let ratio = mean_p / ref_p
+    let db = if ratio > 1.0f32 { 10.0f32 * std.f32.log10(ratio) } else { 0.0f32 }
+    let band_norm = std.f32.clamp(db / 26.0f32, 0.0f32, 1.0f32)
+    let blended = std.f32.clamp(band_norm * 0.72f32 + overall * 0.28f32, 0.0f32, 1.0f32)
+    std.f32.round(blended * 100.0f32).to_u8()
+}
+
+/// Compute 7 live symmetrical speech-frequency bar heights (0..100) from a 20 ms 16 kHz mic frame.
+/// Returns all zeros when the frame is below the adaptive room noise floor (zero phantom jitter).
+pub fn voice_spectrum_7(frame: [f32], noise_floor: f32) -> Vec<u8> {
+    let rms = frame_rms(frame)
+    let overall_u8 = voice_level_0_100(rms, noise_floor)
+    if overall_u8 == 0u8 || frame.len() == 0u64 {
+        return [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    }
+
+    let n_fft = 512u64
+    let n_copy = std.num.min(frame.len(), n_fft)
+    let win = hann_window(n_copy)
+    let padded = Vec.filled<f32>(n_fft, 0.0f32)
+    for i in 0..n_copy {
+        padded[i] = frame[i] * win[i]
+    }
+    let spec = power_spectrum(padded) catch {
+        std.Malformed { .. } => return [overall_u8, overall_u8, overall_u8, overall_u8, overall_u8, overall_u8, overall_u8]
+    }
+
+    let gate = std.num.max(0.0045f32, noise_floor * 1.55f32)
+    let gate_sq = gate * gate
+    let overall = overall_u8.to_f32() / 100.0f32
+
+    // 512-pt FFT @ 16 kHz -> 31.25 Hz/bin:
+    //   core  (idx 3)   : 94..470 Hz    (vocal fundamental / syllable beat)
+    //   inner (idx 2,4) : 470..1190 Hz  (primary vowel formants)
+    //   mid   (idx 1,5) : 1190..2625 Hz (upper speech formants)
+    //   outer (idx 0,6) : 2625..6000 Hz (consonants & sibilants)
+    let b_core = band_to_0_100(spec, 3u64, 15u64, gate_sq, overall)
+    let b_inner = band_to_0_100(spec, 15u64, 38u64, gate_sq, overall)
+    let b_mid = band_to_0_100(spec, 38u64, 84u64, gate_sq, overall)
+    let b_outer = band_to_0_100(spec, 84u64, 192u64, gate_sq, overall)
+
+    [b_outer, b_mid, b_inner, b_core, b_inner, b_mid, b_outer]
+}

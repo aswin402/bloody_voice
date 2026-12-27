@@ -1,0 +1,334 @@
+namespace voice_os
+
+priv fn exit_ok(s: std.sys.Exit) -> bool {
+    match s {
+        .Code { code } => code == 0u8
+        _ => false
+    }
+}
+
+priv fn run_pipe_stdin(argv: Vec<str>, stdin_text: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.argv_command(argv)
+    // Detach stdout/stderr to Null so Wayland `wl-copy` / X11 `xclip` background clipboard holders exit immediately.
+    let spawn_opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Pipe
+        stdout: std.sys.Stream.Null
+        stderr: std.sys.Stream.Null
+        own_group: false
+        reset_sigpipe: true
+    }
+    let child = std.sys.spawn_io(cmd, spawn_opts) catch {
+        std.sys.IoError { .. } => return false
+    }
+    let wrote = try {
+        child.write_all(std.bytes.of_str(stdin_text))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !wrote {
+        child.abort()
+        return false
+    }
+    child.close_stdin()
+    let exit_status = child.close_exit() catch {
+        std.sys.IoError { .. } => return false
+    }
+    exit_ok(exit_status)
+}
+
+priv fn run_capture_stdout(argv: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.argv_command(argv)
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => return .None
+    }
+    if exit_ok(out.status) {
+        return .Some(out.stdout)
+    }
+    .None
+}
+
+/// Read the current system clipboard text across Wayland, X11, macOS, and Windows.
+pub fn read_clipboard(info: PlatformInfo) -> Option<str> needs { std.sys.Process } {
+    match info.session {
+        .Wayland => run_capture_stdout(["wl-paste", "--no-newline"])
+        .X11 => {
+            if info.clipboard_tool == "xclip" {
+                run_capture_stdout(["xclip", "-selection", "clipboard", "-o"])
+            } else if info.clipboard_tool == "xsel" {
+                run_capture_stdout(["xsel", "--clipboard", "--output"])
+            } else {
+                .None
+            }
+        }
+        .MacAqua => run_capture_stdout(["pbpaste"])
+        .WindowsDesktop => run_capture_stdout(["powershell", "-NoProfile", "-Command", "Get-Clipboard"])
+        .Headless => .None
+    }
+}
+
+/// Write `text` to the system clipboard across Wayland, X11, macOS, and Windows.
+pub fn write_clipboard(info: PlatformInfo, text: str) -> bool needs { std.sys.Process } {
+    match info.session {
+        .Wayland => run_pipe_stdin(["wl-copy"], text)
+        .X11 => {
+            if info.clipboard_tool == "xclip" {
+                run_pipe_stdin(["xclip", "-selection", "clipboard", "-i"], text)
+            } else if info.clipboard_tool == "xsel" {
+                run_pipe_stdin(["xsel", "--clipboard", "--input"], text)
+            } else {
+                false
+            }
+        }
+        .MacAqua => run_pipe_stdin(["pbcopy"], text)
+        .WindowsDesktop => run_pipe_stdin(["powershell", "-NoProfile", "-Command", "$$input | Set-Clipboard"], text)
+        .Headless => false
+    }
+}
+
+/// Read primary selection (highlighted text) for Command Mode editing.
+pub fn read_selection(info: PlatformInfo) -> str needs { std.sys.Process } {
+    match info.session {
+        .Wayland => (run_capture_stdout(["wl-paste", "--primary", "--no-newline"]) ?? (read_clipboard(info) ?? "")).trim()
+        .X11 => {
+            if info.clipboard_tool == "xclip" {
+                (run_capture_stdout(["xclip", "-selection", "primary", "-o"]) ?? (read_clipboard(info) ?? "")).trim()
+            } else {
+                (read_clipboard(info) ?? "").trim()
+            }
+        }
+        _ => (read_clipboard(info) ?? "").trim()
+    }
+}
+
+/// Outcome of an OS text injection attempt.
+@derive(Copy, Eq, Show)
+pub enum InjectOutcome {
+    TypedDirectly
+    PastedViaClipboard
+    CopiedToClipboardOnly
+}
+
+/// Inject `text` into the currently focused application using the cleanest available native strategy.
+pub fn inject_text(info: PlatformInfo, text: str) -> InjectOutcome needs { std.sys.Process, std.sys.Clock } fails { voice_core.VoiceError } {
+    if text.is_empty() {
+        return .TypedDirectly
+    }
+
+    match info.session {
+        .Wayland => {
+            if info.inject_tool == "wtype" {
+                let cmd = std.sys.argv_command(["wtype", "--", text.clone()])
+                let out = std.sys.Process.run_status(cmd) catch {
+                    e => fail .InjectionFailed { detail: "wtype failed: $e" }
+                }
+                if exit_ok(out.status) {
+                    return .TypedDirectly
+                }
+            }
+            if info.inject_tool == "ydotool" {
+                let cmd = std.sys.argv_command(["ydotool", "type", "--key-delay", "1", "--", text.clone()])
+                let out = std.sys.Process.run_status(cmd) catch {
+                    e => fail .InjectionFailed { detail: "ydotool failed: $e" }
+                }
+                if exit_ok(out.status) {
+                    return .TypedDirectly
+                }
+            }
+            if info.inject_tool == "xdotool" {
+                // On GNOME Wayland with XWayland active (VS Code, Chrome, Electron, etc.),
+                // type directly into the focused XWayland cursor if an XWayland window holds focus.
+                let focused = (run_capture_stdout(["xdotool", "getwindowfocus", "getwindowname"]) ?? "").trim()
+                if !focused.is_empty() {
+                    let cmd = std.sys.argv_command(["xdotool", "type", "--clearmodifiers", "--delay", "1", "--", text.clone()])
+                    let out = std.sys.Process.run_status(cmd) catch {
+                        e => fail .InjectionFailed { detail: "xdotool failed: $e" }
+                    }
+                    if exit_ok(out.status) {
+                        return .TypedDirectly
+                    }
+                }
+            }
+            // Native Wayland window without ydotool/wtype: copy to clipboard cleanly so Ctrl+V works immediately.
+            if write_clipboard(info, text) {
+                return .CopiedToClipboardOnly
+            }
+            fail .InjectionFailed {
+                detail: "no Wayland injector available (install wtype for Sway/Hyprland, ydotool for GNOME/universal, or wl-clipboard)"
+            }
+        }
+        .X11 => {
+            if info.inject_tool == "xdotool" {
+                let cmd = std.sys.argv_command(["xdotool", "type", "--clearmodifiers", "--delay", "1", "--", text.clone()])
+                let out = std.sys.Process.run_status(cmd) catch {
+                    e => fail .InjectionFailed { detail: "xdotool failed: $e" }
+                }
+                if exit_ok(out.status) {
+                    return .TypedDirectly
+                }
+            }
+            if write_clipboard(info, text) {
+                return .CopiedToClipboardOnly
+            }
+            fail .InjectionFailed { detail: "no X11 injector available (install xdotool or xclip)" }
+        }
+        .MacAqua => {
+            let prev = read_clipboard(info)
+            if !write_clipboard(info, text) {
+                fail .InjectionFailed { detail: "pbcopy failed on macOS" }
+            }
+            let paste_cmd = std.sys.argv_command([
+                "osascript", "-e", "tell application \"System Events\" to keystroke \"v\" using command down"
+            ])
+            let out = std.sys.Process.run_status(paste_cmd) catch {
+                e => fail .InjectionFailed { detail: "osascript paste failed: $e" }
+            }
+            std.time.sleep(std.time.millis(80i64))
+            if prev is .Some(old_clip) {
+                let _ = write_clipboard(info, old_clip)
+            }
+            if exit_ok(out.status) {
+                return .PastedViaClipboard
+            }
+            .CopiedToClipboardOnly
+        }
+        .WindowsDesktop => {
+            let prev = read_clipboard(info)
+            if !write_clipboard(info, text) {
+                fail .InjectionFailed { detail: "Set-Clipboard failed on Windows" }
+            }
+            let paste_cmd = std.sys.argv_command([
+                "powershell", "-NoProfile", "-Command", "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait('^v')"
+            ])
+            let out = std.sys.Process.run_status(paste_cmd) catch {
+                e => fail .InjectionFailed { detail: "Windows SendKeys failed: $e" }
+            }
+            std.time.sleep(std.time.millis(80i64))
+            if prev is .Some(old_clip) {
+                let _ = write_clipboard(info, old_clip)
+            }
+            if exit_ok(out.status) {
+                return .PastedViaClipboard
+            }
+            .CopiedToClipboardOnly
+        }
+        .Headless => {
+            fail .UnsupportedPlatform { detail: "headless session has no active GUI cursor" }
+        }
+    }
+}
+
+priv fn should_skip_dir(name: str) -> bool {
+    name == ".git" || name == ".blood" || name == "node_modules" || name == "target" || name == "dist" || name == "build" || name == ".venv" || name == "__pycache__"
+}
+
+priv fn walk_files_bounded(
+    dir: str,
+    prefix: str,
+    depth: u32,
+    max_depth: u32,
+    max_files: u64,
+    mut out: Vec<str>,
+) needs { std.sys.Fs } {
+    if depth > max_depth || out.len() >= max_files {
+        return
+    }
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => return
+    }
+    for entry in entries {
+        if out.len() >= max_files {
+            return
+        }
+        let rel = if prefix.is_empty() { entry.name.clone() } else { "${prefix}/${entry.name}" }
+        match entry.kind {
+            .File => out.push(move rel)
+            .Dir => {
+                if !should_skip_dir(entry.name) {
+                    let sub = std.path.join(dir, entry.name)
+                    walk_files_bounded(sub, rel, depth + 1u32, max_depth, max_files, mut out)
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Scan local workspace filenames (bounded & privacy-safe; zero screenshots, zero file contents read).
+pub fn scan_workspace_files(root: str, max_depth: u32, max_files: u64) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    walk_files_bounded(root, "", 0u32, max_depth, max_files, mut out)
+    out
+}
+
+/// Detect the active focused application name without capturing screenshots.
+pub fn detect_active_app(info: PlatformInfo) -> str needs { std.sys.Env, std.sys.Process } {
+    if std.sys.Env.var("BLOODY_VOICE_APP") is .Some(v) && !v.trim().is_empty() {
+        return v.trim()
+    }
+    match info.os {
+        .MacOs => {
+            let res = run_capture_stdout([
+                "osascript", "-e", "tell application \"System Events\" to get name of first application process whose frontmost is true"
+            ])
+            return (res ?? "").trim()
+        }
+        .Linux => {
+            if info.session == .X11 {
+                let res = run_capture_stdout(["xdotool", "getactivewindow", "getwindowclassname"])
+                return (res ?? "").trim()
+            }
+            // Hyprland native IPC query if active.
+            if std.sys.Env.var("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
+                if run_capture_stdout(["hyprctl", "activewindow", "-j"]) is .Some(json) {
+                    let parsed = std.json.Value.parse(json) catch {
+                        std.json.Bad { .. } => return ""
+                    }
+                    if parsed.get_view("class") is .Some(cv) {
+                        return (cv.as_str() ?? "").trim()
+                    }
+                }
+            }
+            ""
+        }
+        _ => ""
+    }
+}
+
+/// Show a lightweight non-blocking desktop toast notification when supported (`notify-send` / macOS).
+pub fn notify_desktop(info: PlatformInfo, title: str, body: str) needs { std.sys.Process } {
+    match info.os {
+        .Linux => {
+            let cmd = std.sys.argv_command([
+                "notify-send", "-a", "Bloody Voice", "-t", "2500", title.clone(), body.clone()
+            ])
+            let _ = try std.sys.Process.run_status(cmd)
+        }
+        .MacOs => {
+            let safe_t = title.replace("\"", "'")
+            let safe_b = body.replace("\"", "'")
+            let cmd = std.sys.argv_command([
+                "osascript", "-e", "display notification \"$safe_b\" with title \"$safe_t\""
+            ])
+            let _ = try std.sys.Process.run_status(cmd)
+        }
+        _ => {}
+    }
+}
+
+/// Probe privacy-safe active context (app name + selected text + local workspace files).
+pub fn probe_context(info: PlatformInfo, workspace_root: str, include_selection: bool) -> voice_core.AppContext needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let app_name = detect_active_app(info)
+    let selected_text = if include_selection { read_selection(info) } else { "" }
+    let workspace_files = if !workspace_root.is_empty() {
+        scan_workspace_files(workspace_root, 4u32, 300u64)
+    } else {
+        []
+    }
+    voice_core.AppContext {
+        app_name
+        window_title: ""
+        selected_text
+        workspace_files
+    }
+}

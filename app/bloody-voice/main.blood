@@ -1,0 +1,779 @@
+namespace bloody_voice
+
+pub fn usage_text() -> str {
+    "bloody-voice 0.0.1 — pure-Blood local-first & online voice dictation engine\n\n"
+}
+
+priv fn print_help() needs { std.sys.Stdio } {
+    let lines: Vec<str> = [
+        "bloody-voice 0.0.1 — fast, open-source, pure-Blood voice dictation engine"
+        ""
+        "USAGE:"
+        "  bloody-voice doctor                       Check OS, audio, injection, and API keys"
+        "  bloody-voice setup uinput                 Show 1-time udev setup for zero-popup /dev/uinput typing"
+        "  bloody-voice init [--force]               Write starter config.json"
+        "  bloody-voice dictate [OPTIONS]            Record from mic (or --file WAV) -> clean -> inject"
+        "  bloody-voice clean [OPTIONS] [TEXT...]    Run Tier-0 / LLM cleanup on text or stdin"
+        "  bloody-voice daemon [--evdev [DEV]]       Start background IPC or pure-Blood evdev PTT daemon"
+        "  bloody-voice ui                           Launch minimal floating Flow Bar pill UI (GTK3+Cairo)"
+        "  bloody-voice trigger <CMD>                Send toggle|start|stop|cancel|command|replay|reload|hud|status|quit"
+        "  bloody-voice hud [--whisper]              Live ANSI Flow Bar microphone waveform & VAD monitor"
+        "  bloody-voice model list|pull|use ...      List, download, or hot-switch local Hugging Face models"
+        "  bloody-voice history [--limit N]          Show recent local dictations"
+        "  bloody-voice stats                        Show WPM and typing time-saved analytics"
+        "  bloody-voice bench                        Benchmark single-core vs multi-core pure-Blood SIMD"
+        "  bloody-voice dict list|add <from> <to>    Manage personal dictionary"
+        "  bloody-voice snippet list|add <cue> <val> Manage voice snippets"
+        ""
+        "DICTATE / CLEAN OPTIONS:"
+        "  --file PATH        Transcribe & clean an existing WAV file (16-bit or 32-bit float PCM)"
+        "  --mode MODE        dictate | code | formal | casual | command | raw"
+        "  --asr PROVIDER     auto | moonshine | groq | deepgram | openai"
+        "  --model ID|PATH    Override local Safetensors ASR model folder for this run"
+        "  --cleaner ENGINE   tier0 | slm | ollama | groq | cerebras | fireworks | openai"
+        "  --whisper          Enable Whisper Mode (soft-knee AGC boost for quiet spaces)"
+        "  --think            Enable Think Mode (pause-tolerant VAD hangover)"
+        "  --max-ms N         Max recording duration in milliseconds (default 30000)"
+        "  --stdout           Print cleaned text to stdout instead of injecting at cursor"
+        "  --no-history       Skip saving this session to history.jsonl"
+        "  --app NAME         Override detected app name for tone/profile testing"
+    ]
+    let _ = try std.sys.Stdio.write_out("${std.text.join(lines, "\n")}\n")
+}
+
+priv fn write_line(s: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out("$s\n")
+}
+
+priv fn key_status(provider: str) -> str needs { std.sys.Env } {
+    if voice_config.resolve_api_key(provider).is_some() { "configured" } else { "not set" }
+}
+
+priv fn cmd_doctor() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let info = voice_os.detect_platform()
+    let cfg_path = voice_config.config_path()
+    let cfg_exists = std.sys.Fs.exists(cfg_path) ?? false
+
+    write_line("bloody-voice doctor")
+    write_line("-------------------")
+    write_line("Platform      : ${voice_os.format_platform_summary(info)}")
+    write_line("IPC Socket    : ${info.ipc_socket_path}")
+    write_line("Config File   : $cfg_path (exists=$cfg_exists)")
+    write_line("History File  : ${voice_config.history_path()}")
+    if info.os == .Linux {
+        let ibus_addr = voice_os.discover_ibus_address() ?? "not detected"
+        let has_ptok = std.sys.Fs.exists(voice_config.portal_token_path()) ?? false
+        write_line("Native IBus   : $ibus_addr")
+        write_line("Portal Token  : $has_ptok")
+    }
+
+    let cfg = load_cfg()
+    let ms_status = voice_asr.inspect_model_dir(voice_config.resolve_moonshine_dir(cfg))
+    let slm_status = voice_asr.inspect_model_dir(voice_config.resolve_slm_dir(cfg))
+    write_line("")
+    write_line("Local Pure-Blood Models (100% Offline, caps=[.Fs], zero C/whisper.cpp):")
+    write_line("  Moonshine ASR : ${ms_status.dir} (ready=${ms_status.is_ready()})")
+    write_line("  Local SLM     : ${slm_status.dir} (ready=${slm_status.is_ready()})")
+    if !ms_status.is_ready() {
+        write_line("    -> Place UsefulSensors/moonshine-tiny (config.json, model.safetensors, tokenizer.json) there for --asr moonshine")
+    }
+    write_line("")
+    write_line("Online API Keys (env vars):")
+    write_line("  GROQ_API_KEY      : ${key_status("groq")}")
+    write_line("  DEEPGRAM_API_KEY  : ${key_status("deepgram")}")
+    write_line("  OPENAI_API_KEY    : ${key_status("openai")}")
+    write_line("  CEREBRAS_API_KEY  : ${key_status("cerebras")}")
+    write_line("  FIREWORKS_API_KEY : ${key_status("fireworks")}")
+
+    if info.capture_tool.is_empty() {
+        write_line("")
+        write_line("TIP: No audio capture tool detected. Install pipewire (pw-cat), pulseaudio (parec), alsa-utils (arecord), sox (rec), or ffmpeg.")
+    }
+    if info.session == .Wayland && voice_core.ascii_lower(info.desktop).contains("gnome") {
+        write_line("")
+        write_line("TIP (Ubuntu GNOME Wayland):")
+        write_line("  1. Start daemon + pill: bloody-voice daemon & bloody-voice ui")
+        write_line("  2. Native IBus cursor typing (live underlined pre-edit + zero popup) activates automatically when ibus-daemon is running.")
+        write_line("  3. Optional universal /dev/uinput setup: bloody-voice setup uinput")
+    }
+    0u8
+}
+
+priv fn cmd_init(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let force = false
+    for a in args {
+        if a == "--force" { force = true }
+    }
+    let path = voice_config.config_path()
+    let exists = std.sys.Fs.exists(path) ?? false
+    if exists && !force {
+        write_line("Config already exists at $path (pass --force to overwrite).")
+        return 0u8
+    }
+    let res = try {
+        voice_config.save_config_at(path, voice_config.Config.default())?
+        write_line("Wrote starter config to $path")
+        0u8
+    } catch {
+        std.sys.IoError { path: p, kind, .. } => {
+            std.sys.Stdio.eprintln("error saving config ($p): $kind")
+            1u8
+        }
+        std.json.Bad { .. } => {
+            std.sys.Stdio.eprintln("error formatting config JSON")
+            1u8
+        }
+    }
+    res
+}
+
+priv fn load_cfg() -> voice_config.Config needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let path = voice_config.config_path()
+    try { voice_config.load_config_at(path)? } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("warning: failed reading $path ($kind); using defaults")
+            voice_config.Config.default()
+        }
+        std.Malformed { at } => {
+            std.sys.Stdio.eprintln("warning: invalid UTF-8 in $path at byte $at; using defaults")
+            voice_config.Config.default()
+        }
+        std.json.Bad { .. } => {
+            std.sys.Stdio.eprintln("warning: malformed JSON in $path; using defaults")
+            voice_config.Config.default()
+        }
+    }
+}
+
+priv fn cmd_clean(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Stdio, std.tasks.Tasks, voice_net.HttpTransport } {
+    let cfg = load_cfg()
+    let mode_s = ""
+    let cleaner_s = ""
+    let app_s = ""
+    let words: Vec<str> = []
+    let i = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--mode" && i + 1u64 < args.len() {
+            mode_s = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if a == "--cleaner" && i + 1u64 < args.len() {
+            cleaner_s = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if a == "--app" && i + 1u64 < args.len() {
+            app_s = args[i + 1u64].clone()
+            i = i + 2u64
+        } else {
+            words.push(a.clone())
+            i += 1u64
+        }
+    }
+
+    let raw = if words.len() > 0u64 {
+        std.text.join(words, " ")
+    } else {
+        let stdin_bytes = std.sys.Stdio.read_all_bytes(1048576u64) ?? std.bytes.Bytes.new()
+        std.text.from_utf8_lossy(stdin_bytes.view_of())
+    }
+
+    let default_mode = voice_core.DictationMode.from_str(cfg.default_mode) ?? .Dictate
+    let mode = if !mode_s.is_empty() {
+        voice_core.DictationMode.from_str(mode_s) ?? default_mode
+    } else if !app_s.is_empty() {
+        voice_core.resolve_mode_for_app(app_s, cfg.profile_entries(), default_mode)
+    } else {
+        default_mode
+    }
+
+    let ws_files = if mode == .Code {
+        voice_os.scan_workspace_files(".", 4u32, 300u64)
+    } else {
+        []
+    }
+    let ctx = voice_core.AppContext {
+        app_name: app_s
+        workspace_files: ws_files
+    }
+    let (date_str, _ts) = voice_config.current_date_and_timestamp()
+    let out = try {
+        let cleaned = clean_text_end_to_end(cfg, ctx, raw, mode, cleaner_s, date_str)?
+        write_line(cleaned)
+        0u8
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("clean error: $e")
+            1u8
+        }
+    }
+    out
+}
+
+priv fn cmd_dictate(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Stdio, std.tasks.Tasks, voice_net.HttpTransport } {
+    let cfg = load_cfg()
+    let info = voice_os.detect_platform()
+    let opts = DictateOptions {}
+    let i = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--file" && i + 1u64 < args.len() {
+            opts.wav_file = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if a == "--mode" && i + 1u64 < args.len() {
+            opts.mode_override = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if a == "--asr" && i + 1u64 < args.len() {
+            opts.asr_override = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if a == "--model" && i + 1u64 < args.len() {
+            opts.model_override = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if a == "--cleaner" && i + 1u64 < args.len() {
+            opts.cleaner_override = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if a == "--max-ms" && i + 1u64 < args.len() {
+            opts.max_duration_ms = std.num.parse_u64(args[i + 1u64]) ?? 30000u64
+            i = i + 2u64
+        } else if a == "--whisper" {
+            opts.whisper_mode = true
+            i += 1u64
+        } else if a == "--think" {
+            opts.think_mode = true
+            i += 1u64
+        } else if a == "--stdout" {
+            opts.stdout_only = true
+            i += 1u64
+        } else if a == "--no-history" {
+            opts.no_history = true
+            i += 1u64
+        } else {
+            i += 1u64
+        }
+    }
+
+    let code = try {
+        let (tr, _audio) = execute_dictation(cfg, info, opts)?
+        write_line(tr.cleaned)
+        std.sys.Stdio.eprintln("[bloody_voice] ${tr.wpm} WPM | ${tr.audio_ms}ms | asr=${tr.asr_provider} | cleaner=${tr.cleaner_provider}")
+        0u8
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("dictate error: $e")
+            1u8
+        }
+    }
+    code
+}
+
+priv fn cmd_trigger(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Stdio } {
+    if args.len() < 2u64 {
+        std.sys.Stdio.eprintln("usage: bloody-voice trigger toggle|start|stop|cancel|command|replay|reload|hud|status|quit")
+        return 2u8
+    }
+    let .Some(ipc_cmd) = voice_os.IpcCommand.from_wire(args[1]) else {
+        std.sys.Stdio.eprintln("unknown trigger command: ${args[1]}")
+        return 2u8
+    }
+    let info = voice_os.detect_platform()
+    let code = try {
+        let reply = voice_os.send_ipc_command(info.ipc_socket_path, ipc_cmd)?
+        write_line(reply)
+        0u8
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("trigger error: $e")
+            1u8
+        }
+    }
+    code
+}
+
+priv fn cmd_history(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let limit = 15u64
+    let i = 1u64
+    while i < args.len() {
+        if args[i] == "--limit" && i + 1u64 < args.len() {
+            limit = std.num.parse_u64(args[i + 1u64]) ?? 15u64
+            i = i + 2u64
+        } else {
+            i += 1u64
+        }
+    }
+    let path = voice_config.history_path()
+    let entries = try { voice_config.load_history_at(path)? } catch {
+        std.sys.IoError { .. } => []
+        std.Malformed { .. } => []
+    }
+    if entries.len() == 0u64 {
+        write_line("No dictation history recorded yet ($path).")
+        return 0u8
+    }
+    let start = if entries.len() > limit { entries.len() - limit } else { 0u64 }
+    for idx in start..entries.len() {
+        let e = entries.get_view(idx)
+        if e is .Some(row) {
+            write_line("[${row.timestamp}] (${row.mode}, ${row.wpm} WPM) ${row.cleaned}")
+        }
+    }
+    0u8
+}
+
+priv fn cmd_stats() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let path = voice_config.history_path()
+    let entries = try { voice_config.load_history_at(path)? } catch {
+        std.sys.IoError { .. } => []
+        std.Malformed { .. } => []
+    }
+    let s = voice_config.compute_usage_stats(entries)
+    write_line("bloody-voice local analytics")
+    write_line("----------------------------")
+    write_line("Sessions       : ${s.sessions}")
+    write_line("Total words    : ${s.total_words}")
+    write_line("Audio spoken   : ${s.total_audio_ms / 1000u64}s")
+    write_line("Average speed  : ${s.avg_wpm} WPM")
+    write_line("Est. time saved: ${s.seconds_saved}s (vs 45 WPM typing)")
+    0u8
+}
+
+priv fn cmd_dict(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let cfg = load_cfg()
+    if args.len() < 2u64 || args[1] == "list" {
+        for d in cfg.dictionary {
+            write_line("${d.spoken} -> ${d.written}")
+        }
+        return 0u8
+    }
+    if args[1] == "add" && args.len() >= 4u64 {
+        cfg.dictionary.push(voice_config.DictItem { spoken: args[2].clone(), written: args[3].clone() })
+        let path = voice_config.config_path()
+        let code = try {
+            voice_config.save_config_at(path, cfg)?
+            write_line("Added dictionary entry: ${args[2]} -> ${args[3]}")
+            0u8
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("error saving dictionary: $kind")
+                1u8
+            }
+            std.json.Bad { .. } => {
+                std.sys.Stdio.eprintln("error encoding dictionary JSON")
+                1u8
+            }
+        }
+        return code
+    }
+    std.sys.Stdio.eprintln("usage: bloody-voice dict list | add <spoken> <written>")
+    2u8
+}
+
+priv fn cmd_snippet(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let cfg = load_cfg()
+    if args.len() < 2u64 || args[1] == "list" {
+        for s in cfg.snippets {
+            write_line("\"${s.cue}\" -> ${s.expansion}")
+        }
+        return 0u8
+    }
+    if args[1] == "add" && args.len() >= 4u64 {
+        cfg.snippets.push(voice_config.SnippetItem { cue: args[2].clone(), expansion: args[3].clone() })
+        let path = voice_config.config_path()
+        let code = try {
+            voice_config.save_config_at(path, cfg)?
+            write_line("Added snippet: \"${args[2]}\" -> ${args[3]}")
+            0u8
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("error saving snippet: $kind")
+                1u8
+            }
+            std.json.Bad { .. } => {
+                std.sys.Stdio.eprintln("error encoding snippet JSON")
+                1u8
+            }
+        }
+        return code
+    }
+    std.sys.Stdio.eprintln("usage: bloody-voice snippet list | add <cue> <expansion>")
+    2u8
+}
+
+priv fn save_and_reload_model_switch(mut cfg: voice_config.Config, target: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Stdio } {
+    let summary = apply_model_switch(mut cfg, target) catch {
+        e => {
+            std.sys.Stdio.eprintln("model switch failed: $e")
+            return 1u8
+        }
+    }
+    let cfg_path = voice_config.config_path()
+    let saved = try {
+        voice_config.save_config_at(cfg_path, cfg)?
+        true
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("error saving config ($cfg_path): $kind")
+            false
+        }
+        std.json.Bad { .. } => {
+            std.sys.Stdio.eprintln("error encoding config JSON")
+            false
+        }
+    }
+    if !saved {
+        return 1u8
+    }
+    write_line("Active model updated: $summary")
+    let info = voice_os.detect_platform()
+    if (std.sys.Fs.exists(info.ipc_socket_path) ?? false) {
+        let reply = voice_os.send_ipc_command(info.ipc_socket_path, .Reload) catch {
+            e => {
+                std.sys.Stdio.eprintln("[bloody_voice] note: could not notify daemon ($e); config saved for next start.")
+                "offline"
+            }
+        }
+        if reply != "offline" {
+            write_line("Daemon hot-reloaded: $reply")
+        }
+    }
+    0u8
+}
+
+priv fn cmd_model(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Stdio } {
+    let cfg = load_cfg()
+    let models_root = voice_config.models_root_dir()
+    let active_asr_dir = voice_config.resolve_moonshine_dir(cfg)
+    let active_slm_dir = voice_config.resolve_slm_dir(cfg)
+
+    if args.len() < 2u64 || args[1] == "list" {
+        write_line("Active configuration:")
+        write_line("  ASR     : ${cfg.asr_provider} (${voice_config.model_dir_basename(active_asr_dir)} -> $active_asr_dir)")
+        write_line("  Cleaner : ${cfg.cleaner_provider} (${if cfg.cleaner_provider == "slm" { active_slm_dir.clone() } else { "deterministic / remote" }})")
+        write_line("")
+        write_line("Installed local models ($models_root):")
+        write_line("-----------------------------------------------------------------")
+        let installed = voice_config.list_installed_model_dirs()
+        if installed.len() == 0u64 {
+            write_line("  (none yet — run `bloody-voice model pull moonshine-tiny --use`)")
+        } else {
+            for dir in installed {
+                let st = voice_asr.inspect_model_dir(dir)
+                let name = voice_config.model_dir_basename(dir)
+                let mark = if dir == active_asr_dir && (cfg.asr_provider == "moonshine" || cfg.asr_provider == "auto" || cfg.asr_provider == "local") {
+                    " *ACTIVE ASR*"
+                } else if dir == active_slm_dir && cfg.cleaner_provider == "slm" {
+                    " *ACTIVE SLM*"
+                } else {
+                    ""
+                }
+                let mt = if st.model_type.is_empty() { "unknown" } else { st.model_type }
+                write_line("  $name [${st.role} / $mt] ready=${st.is_ready()}$mark")
+                write_line("    dir : $dir")
+            }
+        }
+        write_line("")
+        write_line("Downloadable catalog (`bloody-voice model pull <ID|hf:owner/repo> [--as NAME] [--use]`):")
+        write_line("-----------------------------------------------------------------")
+        for spec in voice_net.builtin_models() {
+            let dir = std.path.join(models_root, spec.subdir)
+            let ready = voice_asr.inspect_model_dir(dir).is_ready()
+            write_line("  ${spec.id} [${spec.kind}] installed=$ready")
+            write_line("    repo : ${spec.hf_repo}")
+            write_line("    info : ${spec.description}")
+        }
+        write_line("")
+        write_line("Switch any installed model (or provider) with:")
+        write_line("  bloody-voice model use <moonshine-tiny|moonshine-base|smollm2-135m|qwen2.5-0.5b|DIR|tier0|auto>")
+        return 0u8
+    }
+
+    if args[1] == "use" && args.len() >= 3u64 {
+        return save_and_reload_model_switch(mut cfg, args[2])
+    }
+
+    if args[1] == "pull" && args.len() >= 3u64 {
+        let model_id = args[2]
+        let .Some(spec) = voice_net.resolve_model_spec(model_id) else {
+            std.sys.Stdio.eprintln("unknown model '$model_id' (run `bloody-voice model list` or pass `hf:owner/repo`)")
+            return 2u8
+        }
+        let custom_dir = ""
+        let alias_name = ""
+        let force = false
+        let use_after = false
+        let i = 3u64
+        while i < args.len() {
+            if args[i] == "--dir" && i + 1u64 < args.len() {
+                custom_dir = args[i + 1u64].clone()
+                i = i + 2u64
+            } else if args[i] == "--as" && i + 1u64 < args.len() {
+                alias_name = args[i + 1u64].clone()
+                i = i + 2u64
+            } else if args[i] == "--force" {
+                force = true
+                i += 1u64
+            } else if args[i] == "--use" {
+                use_after = true
+                i += 1u64
+            } else {
+                i += 1u64
+            }
+        }
+        let dest = if !custom_dir.is_empty() {
+            custom_dir
+        } else if !alias_name.is_empty() {
+            std.path.join(models_root, alias_name)
+        } else {
+            std.path.join(models_root, spec.subdir)
+        }
+        std.sys.Stdio.eprintln("[bloody_voice] Pulling ${spec.hf_repo} -> $dest ...")
+        let pulled_ok = try {
+            let downloaded = voice_net.pull_hf_model(spec, dest, force)?
+            if downloaded.len() == 0u64 {
+                write_line("Model already present at $dest (pass --force to re-download).")
+            } else {
+                write_line("Downloaded ${std.text.join(downloaded, ", ")} -> $dest")
+            }
+            true
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("model pull failed: $e")
+                false
+            }
+        }
+        if !pulled_ok {
+            return 1u8
+        }
+        let st = voice_asr.inspect_model_dir(dest)
+        write_line("Detected architecture: model_type=${st.model_type} role=${st.role} ready=${st.is_ready()}")
+        if use_after {
+            let rc = save_and_reload_model_switch(mut cfg, dest)
+            if rc == 0u8 {
+                let pinfo = voice_os.detect_platform()
+                voice_os.notify_desktop(pinfo, "Bloody Voice — Model Ready", "Activated ${voice_config.model_dir_basename(dest)}")
+            }
+            return rc
+        }
+        write_line("Activate it anytime with: bloody-voice model use ${voice_config.model_dir_basename(dest)}")
+        return 0u8
+    }
+
+    std.sys.Stdio.eprintln("usage: bloody-voice model list | use <ID|PATH|tier0|auto> | pull <ID|hf:owner/repo> [--as NAME] [--dir PATH] [--use] [--force]")
+    2u8
+}
+
+priv fn cmd_hud(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let whisper = false
+    let max_ms = 15000u64
+    let i = 1u64
+    while i < args.len() {
+        if args[i] == "--whisper" {
+            whisper = true
+            i += 1u64
+        } else if args[i] == "--max-ms" && i + 1u64 < args.len() {
+            max_ms = std.num.parse_u64(args[i + 1u64]) ?? 15000u64
+            i = i + 2u64
+        } else {
+            i += 1u64
+        }
+    }
+    let info = voice_os.detect_platform()
+    let .Some(cmd) = voice_os.build_capture_command(info) else {
+        std.sys.Stdio.eprintln("hud: no supported microphone capture tool found")
+        return 1u8
+    }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch {
+        e => {
+            std.sys.Stdio.eprintln("hud: failed starting ${info.capture_tool}: $e")
+            return 1u8
+        }
+    }
+    let frontend = voice_dsp.AudioFrontend.new(if whisper { voice_dsp.FrontendConfig.whisper() } else { voice_dsp.FrontendConfig.default() })
+    let vad = voice_dsp.Vad.new(if whisper { voice_dsp.VadConfig.whisper_mode() } else { voice_dsp.VadConfig.default() })
+    let hud = FlowHud.new(14u64)
+    let raw_buf = std.bytes.Bytes.with_capacity(4096u64)
+    let frame_bytes = voice_dsp.FRAME_SAMPLES_20MS * 2u64
+    let timer = std.time.Timer.start()
+
+    while timer.elapsed_ms() < max_ms {
+        let n = child.read_stdout_within(mut raw_buf, 150000000u64) catch {
+            std.sys.IoError { kind: .TimedOut, .. } => continue
+            std.sys.IoError { kind: .WouldBlock, .. } => continue
+            std.sys.IoError { .. } => break
+        }
+        if n == 0u64 {
+            continue
+        }
+        while raw_buf.len() >= frame_bytes {
+            let chunk = raw_buf.view_range(0u64, frame_bytes)
+            let frame = voice_dsp.pcm_i16le_to_f32(chunk)
+            raw_buf.consume(frame_bytes)
+            let rms = frontend.process_in_place(mut frame.view_of_mut())
+            let ev = vad.process_frame(frame)
+            hud.push_rms(rms)
+            let state = match ev {
+                .SpeechStart | .Speaking => if whisper { "WHISPER" } else { "SPEAKING" }
+                .SpeechEnd => "END"
+                .Silence => "IDLE"
+            }
+            draw_flow_bar_stderr(hud.format_line(state, .Dictate, true, timer.elapsed_ms(), ""))
+        }
+    }
+    child.abort()
+    clear_flow_bar_stderr()
+    write_line("HUD monitor stopped.")
+    0u8
+}
+
+priv fn bench_size(rows: u64, cols: u64, iters: u64) needs { std.sys.Stdio, std.tasks.Tasks } {
+    let w_data = Vec.with_capacity<f32>(rows * cols)
+    let st = 1337u64
+    for _ in 0..(rows * cols) {
+        st = st.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+        w_data.push(((st >> 33u64) & 0xFFFFu64).to_f32() / 32768.0f32 - 1.0f32)
+    }
+    let x = Vec.with_capacity<f32>(cols)
+    for i in 0..cols {
+        x.push(std.f32.sin(0.03f32 * i.to_f32()))
+    }
+    let out = Vec.filled<f32>(rows, 0.0f32)
+
+    let w_f32 = try { voice_tensor.WeightMatrix.from_f32(rows, cols, w_data.clone())? } catch {
+        e => { std.sys.Stdio.eprintln("bench init failed: $e"); return }
+    }
+    let w_q8 = try { voice_tensor.WeightMatrix.from_f32_quantized_q8_0(rows, cols, w_data)? } catch {
+        e => { std.sys.Stdio.eprintln("bench q8 init failed: $e"); return }
+    }
+    let w_q4 = try { voice_tensor.WeightMatrix.from_f32_quantized_q4_0(rows, cols, w_data)? } catch {
+        e => { std.sys.Stdio.eprintln("bench q4 init failed: $e"); return }
+    }
+
+    let t0 = std.perf.now_ns()
+    for _ in 0..iters {
+        let _ = try w_f32.matvec(x, .None, mut out.view_of_mut())
+    }
+    let f32_1t = (std.perf.now_ns() - t0) / (iters * 1000u64)
+    let _ = out[0].black_box()
+
+    let t1 = std.perf.now_ns()
+    for _ in 0..iters {
+        let _ = try w_f32.matvec_par(x, .None, mut out.view_of_mut())
+    }
+    let f32_mt = (std.perf.now_ns() - t1) / (iters * 1000u64)
+    let _ = out[0].black_box()
+
+    let t2 = std.perf.now_ns()
+    for _ in 0..iters {
+        let _ = try w_q8.matvec(x, .None, mut out.view_of_mut())
+    }
+    let q8_1t = (std.perf.now_ns() - t2) / (iters * 1000u64)
+    let _ = out[0].black_box()
+
+    let t3 = std.perf.now_ns()
+    for _ in 0..iters {
+        let _ = try w_q8.matvec_par(x, .None, mut out.view_of_mut())
+    }
+    let q8_mt = (std.perf.now_ns() - t3) / (iters * 1000u64)
+    let _ = out[0].black_box()
+
+    let t4 = std.perf.now_ns()
+    for _ in 0..iters {
+        let _ = try w_q4.matvec_par(x, .None, mut out.view_of_mut())
+    }
+    let q4_mt = (std.perf.now_ns() - t4) / (iters * 1000u64)
+    let _ = out[0].black_box()
+
+    write_line("Matrix ${rows}x${cols} ($iters iters, PoolTasks width=${std.tasks.Tasks.width()}):")
+    write_line("  FP32 SIMD (1-core / multi-core) : ${f32_1t} us/op  /  ${f32_mt} us/op")
+    write_line("  Q8_0 SIMD (1-core / multi-core) : ${q8_1t} us/op  /  ${q8_mt} us/op  (~3.8x less RAM)")
+    write_line("  Q4_0      (multi-core)          : ${q4_mt} us/op  (~7.1x less RAM)")
+}
+
+priv fn cmd_bench() -> u8 needs { std.sys.Stdio, std.tasks.Tasks } {
+    write_line("bloody-voice pure-Blood SIMD + PoolTasks CPU benchmark")
+    write_line("------------------------------------------------------")
+    bench_size(512u64, 512u64, 200u64)
+    bench_size(2048u64, 2048u64, 40u64)
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, voice_net.HttpTransport.Curl, voice_ui.PillBackend, voice_ui.PortalBackend, voice_ui.IbusBackend, voice_ui.UinputBackend } {
+        let args = std.os.args()
+        if args.len() == 0u64 {
+            print_help()
+            return 0u8
+        }
+        let sub = args[0]
+        if sub == "help" || sub == "-h" || sub == "--help" {
+            print_help()
+            return 0u8
+        }
+        if sub == "doctor" {
+            return cmd_doctor()
+        }
+        if sub == "setup" {
+            write_line(voice_os.uinput_setup_guide())
+            return 0u8
+        }
+        if sub == "init" {
+            return cmd_init(args)
+        }
+        if sub == "clean" {
+            return cmd_clean(args)
+        }
+        if sub == "dictate" {
+            return cmd_dictate(args)
+        }
+        if sub == "daemon" {
+            let cfg = load_cfg()
+            let info = voice_os.detect_platform()
+            let use_evdev = false
+            let evdev_path = ""
+            let i = 1u64
+            while i < args.len() {
+                if args[i] == "--evdev" {
+                    use_evdev = true
+                    if i + 1u64 < args.len() && !args[i + 1u64].starts_with("-") {
+                        evdev_path = args[i + 1u64].clone()
+                        i = i + 2u64
+                    } else {
+                        i += 1u64
+                    }
+                } else {
+                    i += 1u64
+                }
+            }
+            if use_evdev {
+                return run_evdev_daemon(cfg, info, evdev_path)
+            }
+            return run_ipc_daemon(cfg, info)
+        }
+        if sub == "ui" {
+            return run_floating_ui()
+        }
+        if sub == "hud" {
+            return cmd_hud(args)
+        }
+        if sub == "model" {
+            return cmd_model(args)
+        }
+        if sub == "trigger" {
+            return cmd_trigger(args)
+        }
+        if sub == "history" {
+            return cmd_history(args)
+        }
+        if sub == "stats" {
+            return cmd_stats()
+        }
+        if sub == "bench" {
+            return cmd_bench()
+        }
+        if sub == "dict" {
+            return cmd_dict(args)
+        }
+        if sub == "snippet" {
+            return cmd_snippet(args)
+        }
+        std.sys.Stdio.eprintln("unknown subcommand: $sub (run `bloody-voice --help`)")
+        2u8
+    }
+}

@@ -1,0 +1,69 @@
+namespace voice_tok
+
+test "sentencepiece moonshine tokenizer decodes metaspace, special tokens, and utf8 byte fallback" {
+    let hf_json = r#"{
+        "added_tokens": [
+            {"id": 1, "content": "<s>", "special": true},
+            {"id": 2, "content": "</s>", "special": true}
+        ],
+        "model": {
+            "vocab": {
+                "<unk>": 0,
+                "<s>": 1,
+                "</s>": 2,
+                "▁hello": 3,
+                "▁world": 4,
+                "<0xE2>": 5,
+                "<0x80>": 6,
+                "<0x99>": 7,
+                "s": 8
+            },
+            "merges": []
+        }
+    }"#
+    let tok = Tokenizer.from_hf_json(hf_json)?
+    assert tok.style == .SentencePiece
+    assert tok.bos_id == .Some(1u32)
+    assert tok.eos_id == .Some(2u32)
+    assert tok.vocab_size() == 9u64
+
+    // <s> ▁hello ▁world <0xE2><0x80><0x99> s </s> -> "hello world’s"
+    let decoded = tok.decode([1u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32, 2u32], true)
+    assert decoded == "hello world\u{2019}s"
+}
+
+test "byte-level bpe tokenizer parses array merges and round-trips encode/decode" {
+    let hf_json = r#"{
+        "added_tokens": [
+            {"id": 0, "content": "<|endoftext|>", "special": true}
+        ],
+        "model": {
+            "vocab": {
+                "<|endoftext|>": 0,
+                "h": 1,
+                "i": 2,
+                "hi": 3,
+                "Ġ": 4,
+                "b": 5,
+                "y": 6,
+                "e": 7,
+                "Ġb": 8,
+                "ye": 9,
+                "Ġbye": 10
+            },
+            "merges": [
+                ["h", "i"],
+                ["Ġ", "b"],
+                ["y", "e"],
+                ["Ġb", "ye"]
+            ]
+        }
+    }"#
+    let tok = Tokenizer.from_hf_json(hf_json)?
+    assert tok.style == .ByteLevelBpe
+    assert tok.eos_id == .Some(0u32)
+
+    let ids = tok.encode("hi bye")
+    assert ids == [3u32, 10u32]
+    assert tok.decode(ids, true) == "hi bye"
+}

@@ -1,0 +1,151 @@
+namespace voice_os
+
+/// Linux evdev event type for keyboard/button events (`EV_KEY`).
+pub const EV_KEY: u16 = 1u16
+
+/// Key release value in Linux `struct input_event`.
+pub const KEY_VALUE_UP: i32 = 0i32
+/// Key press value in Linux `struct input_event`.
+pub const KEY_VALUE_DOWN: i32 = 1i32
+/// Key auto-repeat value in Linux `struct input_event`.
+pub const KEY_VALUE_REPEAT: i32 = 2i32
+
+/// Common Linux `input-event-codes.h` key codes for push-to-talk shortcuts.
+pub const KEY_ESC: u16 = 1u16
+pub const KEY_SPACE: u16 = 57u16
+pub const KEY_CAPSLOCK: u16 = 58u16
+pub const KEY_F8: u16 = 66u16
+pub const KEY_RIGHTCTRL: u16 = 97u16
+pub const KEY_RIGHTALT: u16 = 100u16
+
+/// Byte size of Linux 64-bit `struct input_event` (tv_sec: i64, tv_usec: i64, type: u16, code: u16, value: i32).
+pub const INPUT_EVENT_SIZE_64: u64 = 24u64
+
+/// Decoded Linux kernel evdev `input_event`.
+@derive(Copy, Eq, Show)
+pub struct InputEvent {
+    pub sec: i64
+    pub usec: i64
+    pub ev_type: u16
+    pub code: u16
+    pub value: i32
+}
+
+/// Pure-Blood binary decoder for a 24-byte 64-bit Linux `struct input_event`.
+pub fn decode_input_event_64(bytes: [u8]) -> Option<InputEvent> {
+    if bytes.len() < INPUT_EVENT_SIZE_64 {
+        return .None
+    }
+    let r = std.bytes.Reader.new(bytes)
+    let .Some(sec_u) = r.u64_le() else { return .None }
+    let .Some(usec_u) = r.u64_le() else { return .None }
+    let .Some(ev_type) = r.u16_le() else { return .None }
+    let .Some(code) = r.u16_le() else { return .None }
+    let .Some(val_u) = r.u32_le() else { return .None }
+    .Some(InputEvent {
+        sec: sec_u.to_i64()
+        usec: usec_u.to_i64()
+        ev_type
+        code
+        value: val_u.to_i32()
+    })
+}
+
+/// Encode an `InputEvent` into its exact 24-byte 64-bit Linux kernel wire format.
+pub fn encode_input_event_64(ev: InputEvent) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(INPUT_EVENT_SIZE_64)
+    out.push_u64_le(ev.sec.to_u64())
+    out.push_u64_le(ev.usec.to_u64())
+    out.push_u16_le(ev.ev_type)
+    out.push_u16_le(ev.code)
+    out.push_u32_le(ev.value.to_u32())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Convert a decoded Linux `InputEvent` into a `voice_core.HotkeyEvent` for the configured PTT key.
+pub fn map_input_event_to_hotkey(ev: InputEvent, ptt_code: u16) -> Option<voice_core.HotkeyEvent> {
+    if ev.ev_type != EV_KEY {
+        return .None
+    }
+    if ev.code == ptt_code {
+        if ev.value == KEY_VALUE_DOWN {
+            return .Some(.PttDown)
+        }
+        if ev.value == KEY_VALUE_UP {
+            return .Some(.PttUp)
+        }
+        return .None
+    }
+    if ev.code == KEY_ESC && ev.value == KEY_VALUE_DOWN {
+        return .Some(.Cancel)
+    }
+    .None
+}
+
+/// Parse human-friendly hotkey names into Linux `evdev` key codes.
+pub fn key_name_to_code(name: str) -> Option<u16> {
+    let low = voice_core.ascii_lower(name.trim())
+    if low == "rightalt" || low == "ralt" || low == "altgr" { return .Some(KEY_RIGHTALT) }
+    if low == "rightctrl" || low == "rctrl" { return .Some(KEY_RIGHTCTRL) }
+    if low == "capslock" || low == "caps" { return .Some(KEY_CAPSLOCK) }
+    if low == "f8" { return .Some(KEY_F8) }
+    if low == "space" { return .Some(KEY_SPACE) }
+    if low == "esc" || low == "escape" { return .Some(KEY_ESC) }
+    .None
+}
+
+/// Format a Linux `evdev` key code into a readable label.
+pub fn key_code_to_name(code: u16) -> str {
+    if code == KEY_RIGHTALT { return "RightAlt" }
+    if code == KEY_RIGHTCTRL { return "RightCtrl" }
+    if code == KEY_CAPSLOCK { return "CapsLock" }
+    if code == KEY_F8 { return "F8" }
+    if code == KEY_SPACE { return "Space" }
+    if code == KEY_ESC { return "Esc" }
+    "Key($code)"
+}
+
+/// Discover Linux keyboard evdev paths under `/dev/input/by-path/*-event-kbd`.
+pub fn discover_keyboard_evdevs() -> Vec<str> needs { std.sys.Fs } {
+    let dir = "/dev/input/by-path"
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => return []
+    }
+    let out: Vec<str> = []
+    for e in entries {
+        if e.name.ends_with("-event-kbd") {
+            out.push(std.path.join(dir, e.name))
+        }
+    }
+    out
+}
+
+/// Open a Linux evdev input device in non-blocking read mode (pure Blood `std.sys.Fs`, zero C).
+pub fn open_evdev_nonblock(path: str) -> std.os.Fd needs { std.sys.Fs } fails { voice_core.VoiceError } {
+    std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlock) catch {
+        e => fail .UnsupportedPlatform {
+            detail: "cannot open evdev '$path' (add your user to the 'input' group or use IPC daemon mode): $e"
+        }
+    }
+}
+
+/// Non-blockingly drain any available 24-byte kernel `input_event` structs and map matching hotkeys.
+pub fn poll_evdev_hotkeys(
+    fd: std.os.Fd,
+    mut rx_buf: std.bytes.Bytes,
+    ptt_code: u16,
+) -> Vec<voice_core.HotkeyEvent> needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.read_some(fd, mut rx_buf)
+    let events: Vec<voice_core.HotkeyEvent> = []
+    while rx_buf.len() >= INPUT_EVENT_SIZE_64 {
+        let slice = rx_buf.view_range(0u64, INPUT_EVENT_SIZE_64)
+        let decoded = decode_input_event_64(slice)
+        rx_buf.consume(INPUT_EVENT_SIZE_64)
+        if decoded is .Some(ev) {
+            if map_input_event_to_hotkey(ev, ptt_code) is .Some(hk) {
+                events.push(hk)
+            }
+        }
+    }
+    events
+}

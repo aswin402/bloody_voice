@@ -1,0 +1,9 @@
+Package {
+    name: "voice_os"
+    version: "0.0.1"
+    caps: [.Fs, .Process, .Env, .Net, .Clock]
+    deps: [
+        Dep { name: "voice_dsp", caps: [] }
+        Dep { name: "voice_core", caps: [] }
+    ]
+}

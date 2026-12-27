@@ -1,0 +1,295 @@
+namespace voice_dsp
+
+/// Standard sample rate expected by modern speech recognition pipelines (16 kHz mono).
+pub const TARGET_SAMPLE_RATE: u32 = 16000u32
+
+/// Standard 20 ms frame size at 16 kHz (320 samples).
+pub const FRAME_SAMPLES_20MS: u64 = 320u64
+
+/// Standard 32 ms frame size at 16 kHz (512 samples — matches Silero VAD & FFT window).
+pub const FRAME_SAMPLES_32MS: u64 = 512u64
+
+/// Decode little-endian signed 16-bit PCM bytes into normalized f32 samples in [-1.0, 1.0].
+pub fn pcm_i16le_to_f32(raw: [u8]) -> Vec<f32> {
+    let count = raw.len() / 2u64
+    let out = Vec.with_capacity<f32>(count)
+    for i in 0..count {
+        let base = i * 2u64
+        let lo = raw[base].to_u16()
+        let hi = raw[base + 1u64].to_u16()
+        let bits = lo | (hi << 8u16)
+        let signed = bits.to_i16()
+        let sample = signed.to_f32() / 32768.0f32
+        out.push(std.f32.clamp(sample, -1.0f32, 1.0f32))
+    }
+    out
+}
+
+/// Encode normalized f32 samples in [-1.0, 1.0] into little-endian signed 16-bit PCM bytes.
+pub fn pcm_f32_to_i16le(samples: [f32]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(samples.len() * 2u64)
+    for i in 0..samples.len() {
+        let clamped = std.f32.clamp(samples[i], -1.0f32, 1.0f32)
+        let scaled = std.f32.round(clamped * 32767.0f32)
+        let q = std.f32.clamp(scaled, -32768.0f32, 32767.0f32).to_i16()
+        let bits = q.to_u16()
+        out.push_u16_le(bits)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Downmix interleaved multi-channel f32 audio into mono by averaging channels per frame.
+pub fn downmix_to_mono(samples: [f32], channels: u16) -> Vec<f32> {
+    if channels <= 1u16 {
+        let copy = Vec.with_capacity<f32>(samples.len())
+        for i in 0..samples.len() {
+            copy.push(samples[i])
+        }
+        return copy
+    }
+    let ch = channels.to_u64()
+    let frames = samples.len() / ch
+    let inv = 1.0f32 / ch.to_f32()
+    let out = Vec.with_capacity<f32>(frames)
+    for f in 0..frames {
+        let acc = 0.0f32
+        let base = f * ch
+        for c in 0..ch {
+            acc = acc + samples[base + c]
+        }
+        out.push(acc * inv)
+    }
+    out
+}
+
+/// Resample mono f32 audio from `src_rate` to `dst_rate` using linear interpolation.
+pub fn resample_linear(samples: [f32], src_rate: u32, dst_rate: u32) -> Vec<f32> {
+    if samples.len() == 0u64 || src_rate == 0u32 || dst_rate == 0u32 {
+        return []
+    }
+    if src_rate == dst_rate {
+        let copy = Vec.with_capacity<f32>(samples.len())
+        for i in 0..samples.len() {
+            copy.push(samples[i])
+        }
+        return copy
+    }
+    let ratio = src_rate.to_f64() / dst_rate.to_f64()
+    let out_len_f = samples.len().to_f64() / ratio
+    let out_len = std.f64.max(1.0f64, std.f64.floor(out_len_f)).to_u64()
+    let out = Vec.with_capacity<f32>(out_len)
+    let last_idx = samples.len() - 1u64
+    for i in 0..out_len {
+        let src_pos = i.to_f64() * ratio
+        let idx0 = std.f64.floor(src_pos).to_u64()
+        if idx0 >= last_idx {
+            out.push(samples[last_idx])
+        } else {
+            let frac = (src_pos - idx0.to_f64()).to_f32()
+            let s0 = samples[idx0]
+            let s1 = samples[idx0 + 1u64]
+            out.push(s0 + (s1 - s0) * frac)
+        }
+    }
+    out
+}
+
+/// Compute root-mean-square (RMS) energy of an audio frame.
+pub fn frame_rms(samples: [f32]) -> f32 {
+    if samples.len() == 0u64 {
+        return 0.0f32
+    }
+    let sum_sq = 0.0f64
+    for i in 0..samples.len() {
+        let x = samples[i].to_f64()
+        sum_sq = sum_sq + x * x
+    }
+    std.f64.sqrt(sum_sq / samples.len().to_f64()).to_f32()
+}
+
+/// Convert linear RMS amplitude into decibels full scale (dBFS), floored at -96 dB.
+pub fn rms_to_dbfs(rms: f32) -> f32 {
+    if rms <= 0.00001585f32 {
+        return -96.0f32
+    }
+    20.0f32 * std.f32.log10(rms)
+}
+
+/// Compute zero-crossing rate in [0.0, 1.0] for an audio frame.
+pub fn zero_crossing_rate(samples: [f32]) -> f32 {
+    if samples.len() < 2u64 {
+        return 0.0f32
+    }
+    let crossings = 0u64
+    for i in 1..samples.len() {
+        let prev = samples[i - 1u64]
+        let curr = samples[i]
+        if (prev >= 0.0f32 && curr < 0.0f32) || (prev < 0.0f32 && curr >= 0.0f32) {
+            crossings += 1u64
+        }
+    }
+    crossings.to_f32() / (samples.len() - 1u64).to_f32()
+}
+
+/// Compute the DC mean (average sample offset) of an audio frame.
+pub fn frame_dc_mean(samples: [f32]) -> f32 {
+    if samples.len() == 0u64 {
+        return 0.0f32
+    }
+    let sum = 0.0f64
+    for i in 0..samples.len() {
+        sum = sum + samples[i].to_f64()
+    }
+    (sum / samples.len().to_f64()).to_f32()
+}
+
+/// Normalize a captured speech utterance cleanly to target RMS (~0.12) with soft limiting
+/// so quiet built-in laptop microphones transcribe accurately in Moonshine/Whisper.
+pub fn normalize_utterance(samples: [f32]) -> Vec<f32> {
+    let n = samples.len()
+    if n == 0u64 {
+        return []
+    }
+    let mean = frame_dc_mean(samples)
+    let out = Vec.with_capacity<f32>(n)
+    for i in 0..n {
+        out.push(samples[i] - mean)
+    }
+    let rms = frame_rms(out)
+    if rms < 0.001f32 {
+        return out
+    }
+    let gain = std.f32.clamp(0.12f32 / rms, 0.5f32, 12.0f32)
+    for i in 0..n {
+        out[i] = std.f32.tanh(out[i] * gain)
+    }
+    out
+}
+
+/// Configuration for the real-time audio frontend (DC removal + Whisper Mode AGC).
+@derive(Copy)
+pub struct FrontendConfig {
+    pub whisper_mode: bool = false
+    pub target_rms: f32 = 0.12f32
+    pub max_gain: f32 = 6.0f32
+    pub noise_gate_rms: f32 = 0.004f32
+    /// High-pass pole (~100 Hz at 16 kHz) removes hardware wake-up capacitor discharge ramps.
+    pub dc_alpha: f32 = 0.96f32
+}
+
+pub fn FrontendConfig.default() -> FrontendConfig {
+    FrontendConfig {}
+}
+
+pub fn FrontendConfig.whisper() -> FrontendConfig {
+    FrontendConfig {
+        whisper_mode: true
+        target_rms: 0.16f32
+        max_gain: 14.0f32
+        noise_gate_rms: 0.0015f32
+        dc_alpha: 0.96f32
+    }
+}
+
+/// Stateful DC-blocking high-pass filter and soft-knee automatic gain controller.
+@derive(Copy)
+pub struct AudioFrontend {
+    pub config: FrontendConfig
+    priv prev_in: f32 = 0.0f32
+    priv prev_out: f32 = 0.0f32
+    priv current_gain: f32 = 1.0f32
+}
+
+pub fn AudioFrontend.new(config: FrontendConfig) -> AudioFrontend {
+    AudioFrontend { config }
+}
+
+pub fn AudioFrontend.reset(mut f: AudioFrontend) {
+    f.prev_in = 0.0f32
+    f.prev_out = 0.0f32
+    f.current_gain = 1.0f32
+}
+
+/// Process a frame in place: remove DC rumble, apply Whisper Mode AGC if enabled, soft-limit.
+pub fn AudioFrontend.process_in_place(mut f: AudioFrontend, mut frame: [f32]) -> f32 {
+    let alpha = f.config.dc_alpha
+    for i in 0..frame.len() {
+        let x = frame[i]
+        let y = x - f.prev_in + alpha * f.prev_out
+        f.prev_in = x
+        f.prev_out = y
+        frame[i] = y
+    }
+
+    let rms = frame_rms(frame)
+    if !f.config.whisper_mode {
+        return rms
+    }
+
+    let desired_gain = if rms < f.config.noise_gate_rms {
+        1.0f32
+    } else {
+        let raw = f.config.target_rms / rms
+        std.f32.clamp(raw, 1.0f32, f.config.max_gain)
+    }
+
+    // Smooth attack / release to prevent pumping artifacts.
+    let coeff = if desired_gain > f.current_gain { 0.25f32 } else { 0.45f32 }
+    f.current_gain = f.current_gain + (desired_gain - f.current_gain) * coeff
+
+    for i in 0..frame.len() {
+        let boosted = frame[i] * f.current_gain
+        // Soft tanh limiter prevents hard digital clipping on sudden plosives.
+        frame[i] = std.f32.tanh(boosted)
+    }
+    frame_rms(frame)
+}
+
+/// Fixed-capacity ring buffer for zero-allocation pre-roll and recent audio windowing.
+pub struct AudioRing {
+    priv buf: Vec<f32>
+    priv write_pos: u64 = 0u64
+    priv filled: u64 = 0u64
+}
+
+pub fn AudioRing.with_capacity(capacity: u64) -> AudioRing {
+    let cap = if capacity == 0u64 { 1u64 } else { capacity }
+    AudioRing {
+        buf: Vec.filled<f32>(cap, 0.0f32)
+    }
+}
+
+pub fn AudioRing.capacity(r: AudioRing) -> u64 {
+    r.buf.len()
+}
+
+pub fn AudioRing.len(r: AudioRing) -> u64 {
+    r.filled
+}
+
+pub fn AudioRing.clear(mut r: AudioRing) {
+    r.write_pos = 0u64
+    r.filled = 0u64
+}
+
+pub fn AudioRing.push_slice(mut r: AudioRing, samples: [f32]) {
+    let cap = r.buf.len()
+    for i in 0..samples.len() {
+        r.buf[r.write_pos] = samples[i]
+        r.write_pos = (r.write_pos + 1u64) % cap
+        if r.filled < cap {
+            r.filled += 1u64
+        }
+    }
+}
+
+/// Copy the ring contents in chronological order into a contiguous Vec.
+pub fn AudioRing.to_vec(r: AudioRing) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(r.filled)
+    let cap = r.buf.len()
+    let start = if r.filled < cap { 0u64 } else { r.write_pos }
+    for i in 0..r.filled {
+        out.push(r.buf[(start + i) % cap])
+    }
+    out
+}

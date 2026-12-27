@@ -1,0 +1,564 @@
+namespace voice_tensor
+
+/// RoPE pairing layout: `Interleaved` for Moonshine (0::2, 1::2), `SplitHalf` for Qwen/Llama/SmolLM.
+@derive(Copy, Eq, Show)
+pub enum RopeLayout {
+    Interleaved
+    SplitHalf
+}
+
+/// Exact PyTorch `F.conv1d` over channel-first input `[in_ch, in_len]` with weights `[out_ch, in_ch, kernel]`.
+/// Returns flattened `[out_ch, out_len]` where `out_len = (in_len + 2*padding - kernel) / stride + 1`.
+pub fn conv1d(
+    input: [f32],
+    in_ch: u64,
+    in_len: u64,
+    weight: [f32],
+    bias: Option<[f32]>,
+    out_ch: u64,
+    kernel: u64,
+    stride: u64,
+    padding: u64,
+) -> (Vec<f32>, u64) fails { TensorError } {
+    if stride == 0u64 || kernel == 0u64 {
+        fail .ShapeMismatch { detail: "conv1d stride and kernel must be > 0" }
+    }
+    let padded_len = in_len + 2u64 * padding
+    if padded_len < kernel {
+        fail .ShapeMismatch { detail: "conv1d input length ($in_len) shorter than kernel ($kernel)" }
+    }
+    if input.len() != in_ch * in_len || weight.len() != out_ch * in_ch * kernel {
+        fail .ShapeMismatch { detail: "conv1d input/weight size mismatch" }
+    }
+    let out_len = (padded_len - kernel) / stride + 1u64
+    let out = Vec.filled<f32>(out_ch * out_len, 0.0f32)
+    let pad_i = padding.to_i64()
+    let in_len_i = in_len.to_i64()
+
+    for oc in 0..out_ch {
+        let b_val = if bias is .Some(bv) { bv[oc] } else { 0.0f32 }
+        let w_oc_base = oc * in_ch * kernel
+        let o_oc_base = oc * out_len
+        for t in 0..out_len {
+            let acc = b_val
+            let t_start = (t * stride).to_i64() - pad_i
+            for ic in 0..in_ch {
+                let in_base = ic * in_len
+                let w_base = w_oc_base + ic * kernel
+                if t_start >= 0i64 && (t_start + kernel.to_i64()) <= in_len_i {
+                    // Fast SIMD path when kernel window lies completely inside unpadded input.
+                    let in_off = in_base + t_start.to_u64()
+                    acc = acc + dot_f32_simd(input[in_off..(in_off + kernel)], weight[w_base..(w_base + kernel)])
+                } else {
+                    for k in 0..kernel {
+                        let pos = t_start + k.to_i64()
+                        if pos >= 0i64 && pos < in_len_i {
+                            acc = acc + input[in_base + pos.to_u64()] * weight[w_base + k]
+                        }
+                    }
+                }
+            }
+            out[o_oc_base + t] = acc
+        }
+    }
+    (out, out_len)
+}
+
+/// Multi-core parallel `conv1d` distributing output channels across `std.tasks.Tasks` workers.
+pub fn conv1d_par(
+    input: [f32],
+    in_ch: u64,
+    in_len: u64,
+    weight: [f32],
+    bias: Option<[f32]>,
+    out_ch: u64,
+    kernel: u64,
+    stride: u64,
+    padding: u64,
+) -> (Vec<f32>, u64) needs { std.tasks.Tasks } fails { TensorError } {
+    if stride == 0u64 || kernel == 0u64 {
+        fail .ShapeMismatch { detail: "conv1d_par stride and kernel must be > 0" }
+    }
+    let padded_len = in_len + 2u64 * padding
+    if padded_len < kernel {
+        fail .ShapeMismatch { detail: "conv1d_par input length ($in_len) shorter than kernel ($kernel)" }
+    }
+    if input.len() != in_ch * in_len || weight.len() != out_ch * in_ch * kernel {
+        fail .ShapeMismatch { detail: "conv1d_par input/weight size mismatch" }
+    }
+    let out_len = (padded_len - kernel) / stride + 1u64
+    if out_ch < 8u64 || std.tasks.Tasks.width() <= 1u64 {
+        return conv1d(input, in_ch, in_len, weight, bias, out_ch, kernel, stride, padding)?
+    }
+    let out = Vec.filled<f32>(out_ch * out_len, 0.0f32)
+    let pad_i = padding.to_i64()
+    let in_len_i = in_len.to_i64()
+    let stride_w = in_ch * kernel
+
+    std.tasks.par_for_chunks_mut(mut out.view_of_mut(), out_len, { oc, mut dst =>
+        let b_val = if bias is .Some(bv) { bv[oc] } else { 0.0f32 }
+        let w_oc_base = oc * stride_w
+        for t in 0..out_len {
+            let acc = b_val
+            let t_start = (t * stride).to_i64() - pad_i
+            for ic in 0..in_ch {
+                let in_base = ic * in_len
+                let w_base = w_oc_base + ic * kernel
+                if t_start >= 0i64 && (t_start + kernel.to_i64()) <= in_len_i {
+                    let in_off = in_base + t_start.to_u64()
+                    acc = acc + dot_f32_simd(input[in_off..(in_off + kernel)], weight[w_base..(w_base + kernel)])
+                } else {
+                    for k in 0..kernel {
+                        let pos = t_start + k.to_i64()
+                        if pos >= 0i64 && pos < in_len_i {
+                            acc = acc + input[in_base + pos.to_u64()] * weight[w_base + k]
+                        }
+                    }
+                }
+            }
+            dst[t] = acc
+        }
+    })
+    (out, out_len)
+}
+
+/// Transpose `[channels, seq_len]` channel-first tensor to `[seq_len, channels]` token-major layout.
+pub fn transpose_ch_seq_to_seq_ch(src: [f32], channels: u64, seq_len: u64) -> Vec<f32> {
+    let out = Vec.filled<f32>(channels * seq_len, 0.0f32)
+    for c in 0..channels {
+        let c_off = c * seq_len
+        for t in 0..seq_len {
+            out[t * channels + c] = src[c_off + t]
+        }
+    }
+    out
+}
+
+/// In-place PyTorch `GroupNorm(num_groups, channels, eps)` over channel-first `[channels, seq_len]`.
+pub fn group_norm_in_place(
+    mut x: [f32],
+    channels: u64,
+    seq_len: u64,
+    num_groups: u64,
+    weight: [f32],
+    bias: [f32],
+    eps: f32,
+) fails { TensorError } {
+    if num_groups == 0u64 || (channels % num_groups) != 0u64 {
+        fail .ShapeMismatch { detail: "group_norm channels ($channels) not divisible by groups ($num_groups)" }
+    }
+    let ch_per_group = channels / num_groups
+    let group_elems = ch_per_group * seq_len
+    if group_elems == 0u64 {
+        return
+    }
+    let inv_n = 1.0f64 / group_elems.to_f64()
+
+    for g in 0..num_groups {
+        let c_start = g * ch_per_group
+        let sum = 0.0f64
+        for c in c_start..(c_start + ch_per_group) {
+            let off = c * seq_len
+            for t in 0..seq_len {
+                sum = sum + x[off + t].to_f64()
+            }
+        }
+        let mean = sum * inv_n
+        let var_sum = 0.0f64
+        for c in c_start..(c_start + ch_per_group) {
+            let off = c * seq_len
+            for t in 0..seq_len {
+                let d = x[off + t].to_f64() - mean
+                var_sum = var_sum + d * d
+            }
+        }
+        let inv_std = (1.0f64 / std.f64.sqrt(var_sum * inv_n + eps.to_f64())).to_f32()
+        let mean_f = mean.to_f32()
+        for c in c_start..(c_start + ch_per_group) {
+            let w = weight[c]
+            let b = bias[c]
+            let off = c * seq_len
+            for t in 0..seq_len {
+                x[off + t] = ((x[off + t] - mean_f) * inv_std) * w + b
+            }
+        }
+    }
+}
+
+/// Apply PyTorch LayerNorm (`(x - mean) / sqrt(var + eps) * weight + optional bias`) per row of width `dim`.
+pub fn layer_norm_rows(x: [f32], seq_len: u64, dim: u64, weight: [f32], bias: Option<[f32]>, eps: f32, mut out: [f32]) {
+    let inv_d = 1.0f64 / dim.to_f64()
+    for t in 0..seq_len {
+        let off = t * dim
+        let sum = 0.0f64
+        for i in 0..dim {
+            sum = sum + x[off + i].to_f64()
+        }
+        let mean = sum * inv_d
+        let var_sum = 0.0f64
+        for i in 0..dim {
+            let d = x[off + i].to_f64() - mean
+            var_sum = var_sum + d * d
+        }
+        let inv_std = (1.0f64 / std.f64.sqrt(var_sum * inv_d + eps.to_f64())).to_f32()
+        let mean_f = mean.to_f32()
+        for i in 0..dim {
+            let norm = (x[off + i] - mean_f) * inv_std * weight[i]
+            out[off + i] = if bias is .Some(bv) { norm + bv[i] } else { norm }
+        }
+    }
+}
+
+/// Apply Llama/Qwen RMSNorm (`x / sqrt(mean(x^2) + eps) * weight`) per row of width `dim`.
+pub fn rms_norm_rows(x: [f32], seq_len: u64, dim: u64, weight: [f32], eps: f32, mut out: [f32]) {
+    let inv_d = 1.0f64 / dim.to_f64()
+    for t in 0..seq_len {
+        let off = t * dim
+        let ss = 0.0f64
+        for i in 0..dim {
+            let v = x[off + i].to_f64()
+            ss = ss + v * v
+        }
+        let scale = (1.0f64 / std.f64.sqrt(ss * inv_d + eps.to_f64())).to_f32()
+        for i in 0..dim {
+            out[off + i] = x[off + i] * scale * weight[i]
+        }
+    }
+}
+
+/// Exact GELU activation (`0.5 * x * (1 + erf(x / sqrt(2)))`) in place.
+pub fn gelu_in_place(mut x: [f32]) {
+    let inv_sqrt2 = 0.7071067811865475f32
+    for i in 0..x.len() {
+        let v = x[i]
+        x[i] = 0.5f32 * v * (1.0f32 + std.f32.erf(v * inv_sqrt2))
+    }
+}
+
+/// SiLU / Swish activation (`x / (1 + exp(-x))`) in place.
+pub fn silu_in_place(mut x: [f32]) {
+    for i in 0..x.len() {
+        let v = x[i]
+        x[i] = v / (1.0f32 + std.f32.exp(-v))
+    }
+}
+
+/// Elementwise `tanh` in place.
+pub fn tanh_in_place(mut x: [f32]) {
+    for i in 0..x.len() {
+        x[i] = std.f32.tanh(x[i])
+    }
+}
+
+/// Numerically stable softmax in place over `x[0..len]`.
+pub fn softmax_in_place_len(mut x: [f32], len: u64) {
+    let n = std.num.min(len, x.len())
+    if n == 0u64 {
+        return
+    }
+    let m = x[0]
+    for i in 1..n {
+        if x[i] > m {
+            m = x[i]
+        }
+    }
+    let sum = 0.0f32
+    for i in 0..n {
+        let e = std.f32.exp(x[i] - m)
+        x[i] = e
+        sum = sum + e
+    }
+    if sum > 0.0f32 {
+        let inv = 1.0f32 / sum
+        for i in 0..n {
+            x[i] = x[i] * inv
+        }
+    }
+}
+
+/// Numerically stable softmax in place over the entire slice.
+pub fn softmax_in_place(mut x: [f32]) {
+    let n = x.len()
+    softmax_in_place_len(mut x, n)
+}
+
+/// Apply Partial RoPE to one head starting at `offset` inside a flat `[...]` buffer in place.
+pub fn apply_rope_at(mut buf: [f32], offset: u64, head_dim: u64, pos: u64, rotary_dim: u64, theta: f32, layout: RopeLayout) {
+    let rdim = std.num.min(rotary_dim, head_dim)
+    let pairs = rdim / 2u64
+    let pos_f = pos.to_f64()
+    let theta_f = theta.to_f64()
+    let rdim_f = (pairs * 2u64).to_f64()
+
+    for p in 0..pairs {
+        let exp = (2u64 * p).to_f64() / rdim_f
+        let freq = 1.0f64 / std.f64.pow(theta_f, exp)
+        let angle = (pos_f * freq).to_f32()
+        let (sin_v, cos_v) = std.f32.sin_cos(angle)
+        match layout {
+            .Interleaved => {
+                let i0 = offset + 2u64 * p
+                let i1 = i0 + 1u64
+                let x0 = buf[i0]
+                let x1 = buf[i1]
+                buf[i0] = x0 * cos_v - x1 * sin_v
+                buf[i1] = x0 * sin_v + x1 * cos_v
+            }
+            .SplitHalf => {
+                let i0 = offset + p
+                let i1 = offset + p + pairs
+                let x0 = buf[i0]
+                let x1 = buf[i1]
+                buf[i0] = x0 * cos_v - x1 * sin_v
+                buf[i1] = x1 * cos_v + x0 * sin_v
+            }
+        }
+    }
+}
+
+/// Apply Partial Rotary Position Embeddings (RoPE) to one head vector in place.
+/// Only the first `rotary_dim` channels (must be even <= head.len()) are rotated; tail stays raw.
+pub fn apply_rope_head(mut head: [f32], pos: u64, rotary_dim: u64, theta: f32, layout: RopeLayout) {
+    apply_rope_at(mut head, 0u64, head.len(), pos, rotary_dim, theta, layout)
+}
+
+/// Contiguous pre-allocated KV Cache for O(1)-per-step autoregressive Transformer decoding.
+/// Layout: `k[layer, pos, kv_head, head_dim]`, `v[layer, pos, kv_head, head_dim]`.
+pub struct KvCache {
+    pub num_layers: u64
+    pub max_seq: u64
+    pub num_kv_heads: u64
+    pub head_dim: u64
+    pub keys: Vec<f32>
+    pub vals: Vec<f32>
+    pub lengths: Vec<u64>
+}
+
+pub fn KvCache.new(num_layers: u64, max_seq: u64, num_kv_heads: u64, head_dim: u64) -> KvCache {
+    let total = num_layers * max_seq * num_kv_heads * head_dim
+    KvCache {
+        num_layers
+        max_seq
+        num_kv_heads
+        head_dim
+        keys: Vec.filled<f32>(total, 0.0f32)
+        vals: Vec.filled<f32>(total, 0.0f32)
+        lengths: Vec.filled<u64>(num_layers, 0u64)
+    }
+}
+
+pub fn KvCache.reset(mut c: KvCache) {
+    for i in 0..c.lengths.len() {
+        c.lengths[i] = 0u64
+    }
+}
+
+/// Truncate cached sequence length across all layers (enables reusable cached system-prompt prefixes!).
+pub fn KvCache.truncate(mut c: KvCache, new_len: u64) {
+    for i in 0..c.lengths.len() {
+        if c.lengths[i] > new_len {
+            c.lengths[i] = new_len
+        }
+    }
+}
+
+pub fn KvCache.layer_len(c: KvCache, layer: u64) -> u64 {
+    c.lengths[layer]
+}
+
+/// Append one step's K and V (`[num_kv_heads * head_dim]`) into `layer` and return the stored position.
+pub fn KvCache.append(mut c: KvCache, layer: u64, k_step: [f32], v_step: [f32]) -> u64 fails { TensorError } {
+    let pos = c.lengths[layer]
+    if pos >= c.max_seq {
+        fail .ShapeMismatch { detail: "KvCache overflow at layer $layer (max_seq=${c.max_seq})" }
+    }
+    let step_dim = c.num_kv_heads * c.head_dim
+    let dst_off = (layer * c.max_seq + pos) * step_dim
+    for i in 0..step_dim {
+        c.keys[dst_off + i] = k_step[i]
+        c.vals[dst_off + i] = v_step[i]
+    }
+    c.lengths[layer] = pos + 1u64
+    pos
+}
+
+/// Single-step causal multi-head / grouped-query attention using `KvCache`.
+/// `q_step`: `[num_heads * head_dim]` (already RoPE-rotated at `pos`).
+/// `out`: `[num_heads * head_dim]`.
+pub fn causal_attention_from_cache(
+    q_step: [f32],
+    cache: KvCache,
+    layer: u64,
+    num_heads: u64,
+    mut scores_scratch: [f32],
+    mut out: [f32],
+) {
+    let seq_len = cache.lengths[layer]
+    let head_dim = cache.head_dim
+    let kv_heads = cache.num_kv_heads
+    let heads_per_kv = num_heads / kv_heads
+    let step_dim = kv_heads * head_dim
+    let layer_base = layer * cache.max_seq * step_dim
+    let scale = 1.0f32 / std.f32.sqrt(head_dim.to_f32())
+
+    for h in 0..num_heads {
+        let q_off = h * head_dim
+        let qh = q_step[q_off..(q_off + head_dim)]
+        let kvh = h / heads_per_kv
+        let kvh_off = kvh * head_dim
+
+        for t in 0..seq_len {
+            let k_off = layer_base + t * step_dim + kvh_off
+            let kh = cache.keys.view_of()[k_off..(k_off + head_dim)]
+            scores_scratch[t] = dot_f32_simd(qh, kh) * scale
+        }
+        softmax_in_place_len(mut scores_scratch, seq_len)
+
+        for d in 0..head_dim {
+            out[q_off + d] = 0.0f32
+        }
+        for t in 0..seq_len {
+            let w = scores_scratch[t]
+            let v_off = layer_base + t * step_dim + kvh_off
+            for d in 0..head_dim {
+                out[q_off + d] = out[q_off + d] + w * cache.vals[v_off + d]
+            }
+        }
+    }
+}
+
+/// Bidirectional full-sequence multi-head attention (used by Moonshine Encoder).
+/// `q`, `k`, `v`, `out`: `[seq_len, num_heads * head_dim]` (with RoPE already applied to `q` and `k`).
+pub fn bidirectional_attention(
+    q: [f32],
+    k: [f32],
+    v: [f32],
+    seq_len: u64,
+    num_heads: u64,
+    head_dim: u64,
+    mut out: [f32],
+) {
+    let model_dim = num_heads * head_dim
+    let scale = 1.0f32 / std.f32.sqrt(head_dim.to_f32())
+    let scores = Vec.filled<f32>(seq_len, 0.0f32)
+
+    for h in 0..num_heads {
+        let h_off = h * head_dim
+        for ti in 0..seq_len {
+            let q_off = ti * model_dim + h_off
+            let qh = q[q_off..(q_off + head_dim)]
+            for tj in 0..seq_len {
+                let k_off = tj * model_dim + h_off
+                scores[tj] = dot_f32_simd(qh, k[k_off..(k_off + head_dim)]) * scale
+            }
+            softmax_in_place_len(mut scores.view_of_mut(), seq_len)
+            let o_off = ti * model_dim + h_off
+            for d in 0..head_dim {
+                out[o_off + d] = 0.0f32
+            }
+            for tj in 0..seq_len {
+                let w = scores[tj]
+                let v_off = tj * model_dim + h_off
+                for d in 0..head_dim {
+                    out[o_off + d] = out[o_off + d] + w * v[v_off + d]
+                }
+            }
+        }
+    }
+}
+
+/// Single-step decoder cross-attention against precomputed encoder K/V (`[enc_len, num_heads * head_dim]`).
+pub fn cross_attention_step(
+    q_step: [f32],
+    enc_k: [f32],
+    enc_v: [f32],
+    enc_len: u64,
+    num_heads: u64,
+    head_dim: u64,
+    mut scores_scratch: [f32],
+    mut out: [f32],
+) {
+    let model_dim = num_heads * head_dim
+    let scale = 1.0f32 / std.f32.sqrt(head_dim.to_f32())
+    for h in 0..num_heads {
+        let h_off = h * head_dim
+        let qh = q_step[h_off..(h_off + head_dim)]
+        for te in 0..enc_len {
+            let k_off = te * model_dim + h_off
+            scores_scratch[te] = dot_f32_simd(qh, enc_k[k_off..(k_off + head_dim)]) * scale
+        }
+        softmax_in_place_len(mut scores_scratch, enc_len)
+        for d in 0..head_dim {
+            out[h_off + d] = 0.0f32
+        }
+        for te in 0..enc_len {
+            let w = scores_scratch[te]
+            let v_off = te * model_dim + h_off
+            for d in 0..head_dim {
+                out[h_off + d] = out[h_off + d] + w * enc_v[v_off + d]
+            }
+        }
+    }
+}
+
+/// Sliding-window multi-head attention (`|ti - tj| <= window_radius`) for Moonshine v2 ergodic streaming ($O(N \cdot W)$).
+pub fn sliding_window_attention(
+    q: [f32],
+    k: [f32],
+    v: [f32],
+    seq_len: u64,
+    num_heads: u64,
+    head_dim: u64,
+    window_radius: u64,
+    mut out: [f32],
+) {
+    let model_dim = num_heads * head_dim
+    let scale = 1.0f32 / std.f32.sqrt(head_dim.to_f32())
+    let max_win = std.num.min(seq_len, window_radius * 2u64 + 1u64)
+    let scores = Vec.filled<f32>(std.num.max(1u64, max_win), 0.0f32)
+
+    for h in 0..num_heads {
+        let h_off = h * head_dim
+        for ti in 0..seq_len {
+            let lo = if ti > window_radius { ti - window_radius } else { 0u64 }
+            let hi = std.num.min(seq_len, ti + window_radius + 1u64)
+            let wlen = hi - lo
+            let q_off = ti * model_dim + h_off
+            let qh = q[q_off..(q_off + head_dim)]
+            for idx in 0..wlen {
+                let tj = lo + idx
+                let k_off = tj * model_dim + h_off
+                scores[idx] = dot_f32_simd(qh, k[k_off..(k_off + head_dim)]) * scale
+            }
+            softmax_in_place_len(mut scores.view_of_mut(), wlen)
+            let o_off = ti * model_dim + h_off
+            for d in 0..head_dim {
+                out[o_off + d] = 0.0f32
+            }
+            for idx in 0..wlen {
+                let w = scores[idx]
+                let tj = lo + idx
+                let v_off = tj * model_dim + h_off
+                for d in 0..head_dim {
+                    out[o_off + d] = out[o_off + d] + w * v[v_off + d]
+                }
+            }
+        }
+    }
+}
+
+/// Greedy argmax over a logit slice.
+pub fn argmax(logits: [f32]) -> u32 {
+    if logits.len() == 0u64 {
+        return 0u32
+    }
+    let best_idx = 0u64
+    let best_val = logits[0]
+    for i in 1..logits.len() {
+        if logits[i] > best_val {
+            best_val = logits[i]
+            best_idx = i
+        }
+    }
+    best_idx.to_u32()
+}

@@ -1,0 +1,231 @@
+namespace voice_asr
+
+/// Architecture config for decoder-only local cleanup SLMs (Qwen2.5 / Qwen3 / SmolLM2 / Llama).
+@derive(Show)
+pub struct SlmConfig {
+    pub vocab_size: u64 = 151936u64
+    pub hidden_size: u64 = 896u64
+    pub intermediate_size: u64 = 4864u64
+    pub num_hidden_layers: u64 = 24u64
+    pub num_attention_heads: u64 = 14u64
+    pub num_key_value_heads: u64 = 2u64
+    pub max_position_embeddings: u64 = 1024u64
+    pub rms_norm_eps: f32 = 0.000001f32
+    pub rope_theta: f32 = 1000000.0f32
+    pub bos_token_id: u32 = 151643u32
+    pub eos_token_id: u32 = 151645u32
+}
+
+pub fn SlmConfig.from_hf_json(text: str) -> SlmConfig fails { voice_tensor.TensorError } {
+    let root = std.json.Value.parse(text) catch {
+        e => fail .MalformedFormat { detail: "invalid slm config.json: $e" }
+    }
+    let d = SlmConfig {}
+    let n_heads = json_u64_or(root, "num_attention_heads", d.num_attention_heads)
+    SlmConfig {
+        vocab_size: json_u64_or(root, "vocab_size", d.vocab_size)
+        hidden_size: json_u64_or(root, "hidden_size", d.hidden_size)
+        intermediate_size: json_u64_or(root, "intermediate_size", d.intermediate_size)
+        num_hidden_layers: json_u64_or(root, "num_hidden_layers", d.num_hidden_layers)
+        num_attention_heads: n_heads
+        num_key_value_heads: json_u64_or(root, "num_key_value_heads", n_heads)
+        max_position_embeddings: std.num.min(2048u64, json_u64_or(root, "max_position_embeddings", d.max_position_embeddings))
+        rms_norm_eps: json_f32_or(root, "rms_norm_eps", d.rms_norm_eps)
+        rope_theta: json_f32_or(root, "rope_theta", d.rope_theta)
+        bos_token_id: json_u64_or(root, "bos_token_id", d.bos_token_id.to_u64()).to_u32()
+        eos_token_id: json_u64_or(root, "eos_token_id", d.eos_token_id.to_u64()).to_u32()
+    }
+}
+
+priv struct SlmBlock {
+    input_rms_w: Vec<f32>
+    q_proj: voice_tensor.WeightMatrix
+    q_bias: Vec<f32>
+    k_proj: voice_tensor.WeightMatrix
+    k_bias: Vec<f32>
+    v_proj: voice_tensor.WeightMatrix
+    v_bias: Vec<f32>
+    o_proj: voice_tensor.WeightMatrix
+    post_rms_w: Vec<f32>
+    gate_proj: voice_tensor.WeightMatrix
+    up_proj: voice_tensor.WeightMatrix
+    down_proj: voice_tensor.WeightMatrix
+}
+
+/// Pure-Blood GQA Decoder-Only Transformer for local offline text cleanup (Qwen / SmolLM / Llama).
+pub struct SlmModel {
+    pub config: SlmConfig
+    pub tokenizer: voice_tok.Tokenizer
+    priv embed_tokens: Vec<f32>
+    priv layers: Vec<SlmBlock>
+    priv final_rms_w: Vec<f32>
+    priv lm_head: voice_tensor.WeightMatrix
+}
+
+/// Load a Hugging Face Llama/Qwen/SmolLM model directory (`config.json`, `model.safetensors`, `tokenizer.json`).
+pub fn SlmModel.load_dir(dir_path: str, quantize_q8: bool) -> SlmModel needs { std.sys.Fs } fails { voice_tensor.TensorError } {
+    let cfg_path = std.path.join(dir_path, "config.json")
+    let st_path = std.path.join(dir_path, "model.safetensors")
+    let tok_path = std.path.join(dir_path, "tokenizer.json")
+
+    let cfg_text = std.sys.Fs.read_text(cfg_path) catch {
+        std.sys.IoError { kind, .. } => fail .IoFailed { detail: "cannot read $cfg_path: $kind" }
+        std.Malformed { at } => fail .MalformedFormat { detail: "invalid UTF-8 in $cfg_path at $at" }
+    }
+    let config = SlmConfig.from_hf_json(cfg_text)?
+    let st = voice_tensor.SafeTensors.load_file(st_path)?
+    let tokenizer = voice_tok.Tokenizer.load_file(tok_path) catch {
+        e => fail .MalformedFormat { detail: "failed loading slm tokenizer: $e" }
+    }
+
+    let embed_tokens = st.get_vec_f32("model.embed_tokens.weight")?
+    let layers = Vec.with_capacity<SlmBlock>(config.num_hidden_layers)
+    for i in 0..config.num_hidden_layers {
+        let p = "model.layers.$i"
+        layers.push(SlmBlock {
+            input_rms_w: st.get_vec_f32("$p.input_layernorm.weight")?
+            q_proj: st.get_weight_matrix("$p.self_attn.q_proj.weight", quantize_q8)?
+            q_bias: opt_vec(st, "$p.self_attn.q_proj.bias")?
+            k_proj: st.get_weight_matrix("$p.self_attn.k_proj.weight", quantize_q8)?
+            k_bias: opt_vec(st, "$p.self_attn.k_proj.bias")?
+            v_proj: st.get_weight_matrix("$p.self_attn.v_proj.weight", quantize_q8)?
+            v_bias: opt_vec(st, "$p.self_attn.v_proj.bias")?
+            o_proj: st.get_weight_matrix("$p.self_attn.o_proj.weight", quantize_q8)?
+            post_rms_w: st.get_vec_f32("$p.post_attention_layernorm.weight")?
+            gate_proj: st.get_weight_matrix("$p.mlp.gate_proj.weight", quantize_q8)?
+            up_proj: st.get_weight_matrix("$p.mlp.up_proj.weight", quantize_q8)?
+            down_proj: st.get_weight_matrix("$p.mlp.down_proj.weight", quantize_q8)?
+        })
+    }
+    let final_rms_w = st.get_vec_f32("model.norm.weight")?
+    let lm_head = if st.contains("lm_head.weight") {
+        st.get_weight_matrix("lm_head.weight", quantize_q8)?
+    } else if quantize_q8 {
+        voice_tensor.WeightMatrix.from_f32_quantized_q8_0(config.vocab_size, config.hidden_size, embed_tokens)?
+    } else {
+        voice_tensor.WeightMatrix.from_f32(config.vocab_size, config.hidden_size, embed_tokens.clone())?
+    }
+
+    SlmModel { config, tokenizer, embed_tokens, layers, final_rms_w, lm_head }
+}
+
+/// Create a fresh KV Cache sized for `m` up to `max_seq` tokens.
+pub fn SlmModel.new_cache(m: SlmModel, max_seq: u64) -> voice_tensor.KvCache {
+    let head_dim = m.config.hidden_size / m.config.num_attention_heads
+    voice_tensor.KvCache.new(m.config.num_hidden_layers, max_seq, m.config.num_key_value_heads, head_dim)
+}
+
+/// Evaluate one token at position `pos`, updating `cache` in place and writing vocabulary logits to `out_logits`.
+pub fn SlmModel.forward_step(
+    m: SlmModel,
+    token_id: u32,
+    pos: u64,
+    mut cache: voice_tensor.KvCache,
+    mut out_logits: [f32],
+) needs { std.tasks.Tasks } fails { voice_tensor.TensorError } {
+    let dim = m.config.hidden_size
+    let n_heads = m.config.num_attention_heads
+    let kv_heads = m.config.num_key_value_heads
+    let head_dim = dim / n_heads
+    let kv_dim = kv_heads * head_dim
+
+    let emb_off = token_id.to_u64() * dim
+    if emb_off + dim > m.embed_tokens.len() {
+        fail .ShapeMismatch { detail: "SLM token $token_id out of vocab range" }
+    }
+
+    let x = Vec.filled<f32>(dim, 0.0f32)
+    for d in 0..dim {
+        x[d] = m.embed_tokens[emb_off + d]
+    }
+    let norm = Vec.filled<f32>(dim, 0.0f32)
+    let q = Vec.filled<f32>(dim, 0.0f32)
+    let k = Vec.filled<f32>(kv_dim, 0.0f32)
+    let v = Vec.filled<f32>(kv_dim, 0.0f32)
+    let attn = Vec.filled<f32>(dim, 0.0f32)
+    let proj = Vec.filled<f32>(dim, 0.0f32)
+    let gate = Vec.filled<f32>(m.config.intermediate_size, 0.0f32)
+    let up = Vec.filled<f32>(m.config.intermediate_size, 0.0f32)
+    let scores = Vec.filled<f32>(cache.max_seq, 0.0f32)
+
+    for li in 0..m.layers.len() {
+        let .Some(blk) = m.layers.get_view(li) else { break }
+
+        voice_tensor.rms_norm_rows(x, 1u64, dim, blk.input_rms_w, m.config.rms_norm_eps, mut norm.view_of_mut())
+        run_matvec_opt(blk.q_proj, norm, blk.q_bias, mut q.view_of_mut())?
+        run_matvec_opt(blk.k_proj, norm, blk.k_bias, mut k.view_of_mut())?
+        run_matvec_opt(blk.v_proj, norm, blk.v_bias, mut v.view_of_mut())?
+
+        for h in 0..n_heads {
+            let hoff = h * head_dim
+            voice_tensor.apply_rope_at(mut q.view_of_mut(), hoff, head_dim, pos, head_dim, m.config.rope_theta, .SplitHalf)
+        }
+        for kh in 0..kv_heads {
+            let khoff = kh * head_dim
+            voice_tensor.apply_rope_at(mut k.view_of_mut(), khoff, head_dim, pos, head_dim, m.config.rope_theta, .SplitHalf)
+        }
+
+        let _ = cache.append(li, k, v)?
+        voice_tensor.causal_attention_from_cache(q, cache, li, n_heads, mut scores.view_of_mut(), mut attn.view_of_mut())
+        blk.o_proj.matvec_par(attn, .None, mut proj.view_of_mut())?
+        for d in 0..dim {
+            x[d] = x[d] + proj[d]
+        }
+
+        // SwiGLU FFN: down_proj(silu(gate_proj(norm)) * up_proj(norm))
+        voice_tensor.rms_norm_rows(x, 1u64, dim, blk.post_rms_w, m.config.rms_norm_eps, mut norm.view_of_mut())
+        blk.gate_proj.matvec_par(norm, .None, mut gate.view_of_mut())?
+        blk.up_proj.matvec_par(norm, .None, mut up.view_of_mut())?
+        voice_tensor.silu_in_place(mut gate.view_of_mut())
+        for j in 0..m.config.intermediate_size {
+            gate[j] = gate[j] * up[j]
+        }
+        blk.down_proj.matvec_par(gate, .None, mut proj.view_of_mut())?
+        for d in 0..dim {
+            x[d] = x[d] + proj[d]
+        }
+    }
+
+    voice_tensor.rms_norm_rows(x, 1u64, dim, m.final_rms_w, m.config.rms_norm_eps, mut norm.view_of_mut())
+    m.lm_head.matvec_par(norm, .None, mut out_logits)?
+}
+
+/// Run greedy generation from a prompt string using a reusable KV Cache.
+pub fn SlmModel.generate_greedy(
+    m: SlmModel,
+    prompt: str,
+    max_new_tokens: u64,
+    mut cache: voice_tensor.KvCache,
+) -> str needs { std.tasks.Tasks } fails { voice_tensor.TensorError } {
+    let prompt_ids = m.tokenizer.encode(prompt)
+    let logits = Vec.filled<f32>(m.config.vocab_size, 0.0f32)
+    let pos = cache.layer_len(0u64)
+
+    if prompt_ids.len() == 0u64 {
+        m.forward_step(m.config.bos_token_id, pos, mut cache, mut logits.view_of_mut())?
+        pos += 1u64
+    } else {
+        for tid in prompt_ids {
+            if pos >= cache.max_seq {
+                break
+            }
+            m.forward_step(tid, pos, mut cache, mut logits.view_of_mut())?
+            pos += 1u64
+        }
+    }
+
+    let generated: Vec<u32> = []
+    for _ in 0..max_new_tokens {
+        let next_tok = voice_tensor.argmax(logits)
+        if next_tok == m.config.eos_token_id {
+            break
+        }
+        generated.push(next_tok)
+        if pos >= cache.max_seq {
+            break
+        }
+        m.forward_step(next_tok, pos, mut cache, mut logits.view_of_mut())?
+        pos += 1u64
+    }
+    m.tokenizer.decode(generated, true).trim()
+}

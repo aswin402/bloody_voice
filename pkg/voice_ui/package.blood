@@ -1,0 +1,52 @@
+Package {
+    name: "voice_ui"
+    version: "0.0.1"
+    caps: []
+    ffi: Ffi {
+        symbols: ["bv_pill_*", "bv_portal_*", "bv_ibus_*", "bv_uinput_*"]
+        linux: Link {
+            c_sources: ["gtk_pill.c", "portal_input.c", "ibus_bridge.c", "uinput_ioctl.c"]
+            c_flags: [
+                "-I/usr/include/gtk-3.0"
+                "-I/usr/include/pango-1.0"
+                "-I/usr/include/cairo"
+                "-I/usr/include/gdk-pixbuf-2.0"
+                "-I/usr/include/glycin-2"
+                "-I/usr/include/at-spi2-atk/2.0"
+                "-I/usr/include/at-spi-2.0"
+                "-I/usr/include/atk-1.0"
+                "-I/usr/include/dbus-1.0"
+                "-I/usr/lib/x86_64-linux-gnu/dbus-1.0/include"
+                "-I/usr/include/fribidi"
+                "-I/usr/include/pixman-1"
+                "-I/usr/include/harfbuzz"
+                "-I/usr/include/freetype2"
+                "-I/usr/include/libpng16"
+                "-I/usr/include/gio-unix-2.0"
+                "-I/usr/include/glib-2.0"
+                "-I/usr/lib/x86_64-linux-gnu/glib-2.0/include"
+            ]
+            libs: [
+                "gtk-3"
+                "gdk-3"
+                "pangocairo-1.0"
+                "cairo-gobject"
+                "gdk_pixbuf-2.0"
+                "atk-1.0"
+                "pango-1.0"
+                "cairo"
+                "harfbuzz"
+                "gio-2.0"
+                "gobject-2.0"
+                "glib-2.0"
+            ]
+            ld_flags: ["-pthread"]
+        }
+        macos: Link {
+            c_sources: ["stub_pill.c"]
+        }
+        windows: Link {
+            c_sources: ["stub_pill.c"]
+        }
+    }
+}

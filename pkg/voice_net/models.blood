@@ -1,0 +1,183 @@
+namespace voice_net
+
+/// Descriptor for a built-in downloadable Hugging Face model bundle.
+@derive(Eq, Show)
+pub struct ModelSpec {
+    pub id: str
+    pub kind: str
+    pub hf_repo: str
+    pub subdir: str
+    pub description: str
+}
+
+/// Built-in catalog of verified Hugging Face models compatible with pure-Blood `voice_asr`.
+pub fn builtin_models() -> Vec<ModelSpec> {
+    [
+        ModelSpec {
+            id: "moonshine-tiny"
+            kind: "asr"
+            hf_repo: "UsefulSensors/moonshine-tiny"
+            subdir: "moonshine-tiny"
+            description: "Moonshine Tiny (27M) — ultra-fast offline English ASR (~108 MB disk, ~29 MB Q8_0 RAM)"
+        }
+        ModelSpec {
+            id: "moonshine-base"
+            kind: "asr"
+            hf_repo: "UsefulSensors/moonshine-base"
+            subdir: "moonshine-base"
+            description: "Moonshine Base (61M) — higher-accuracy offline English ASR (~245 MB disk, ~65 MB Q8_0 RAM)"
+        }
+        ModelSpec {
+            id: "smollm2-135m"
+            kind: "slm"
+            hf_repo: "HuggingFaceTB/SmolLM2-135M-Instruct"
+            subdir: "smollm2-135m"
+            description: "SmolLM2 135M Instruct — lightest local text cleanup SLM (~270 MB disk)"
+        }
+        ModelSpec {
+            id: "smollm2-360m"
+            kind: "slm"
+            hf_repo: "HuggingFaceTB/SmolLM2-360M-Instruct"
+            subdir: "smollm2-360m"
+            description: "SmolLM2 360M Instruct — balanced fast local text cleanup SLM (~725 MB disk)"
+        }
+        ModelSpec {
+            id: "qwen2.5-0.5b"
+            kind: "slm"
+            hf_repo: "Qwen/Qwen2.5-0.5B-Instruct"
+            subdir: "qwen2.5-0.5b"
+            description: "Qwen2.5 0.5B Instruct — high-obedience local grammar/backtracking cleanup SLM (~990 MB disk)"
+        }
+        ModelSpec {
+            id: "qwen2.5-1.5b"
+            kind: "slm"
+            hf_repo: "Qwen/Qwen2.5-1.5B-Instruct"
+            subdir: "qwen2.5-1.5b"
+            description: "Qwen2.5 1.5B Instruct — pro-grade local grammar & formatting cleanup SLM (~3.1 GB disk)"
+        }
+    ]
+}
+
+/// Look up a built-in model spec by short ID, `hf:owner/repo`, or bare `owner/repo`.
+pub fn resolve_model_spec(name: str) -> Option<ModelSpec> {
+    let trimmed = name.trim()
+    let low = voice_core.ascii_lower(trimmed)
+    for spec in builtin_models() {
+        if spec.id == low {
+            return .Some(spec.clone())
+        }
+    }
+    let repo = if trimmed.starts_with("hf:") && trimmed.len() > 3u64 {
+        let b: [u8] = trimmed
+        let out = std.bytes.Bytes.with_capacity(b.len() - 3u64)
+        out.push_bytes(b[3..b.len()])
+        std.bytes.Bytes.into_str(move out) ?? ""
+    } else if trimmed.contains("/") && !trimmed.starts_with("/") && !trimmed.starts_with(".") {
+        trimmed.clone()
+    } else {
+        ""
+    }
+    if repo.contains("/") {
+        let parts = repo.split("/")
+        let leaf = if parts.len() >= 2u64 && !parts[parts.len() - 1u64].trim().is_empty() {
+            parts[parts.len() - 1u64].trim()
+        } else {
+            repo.replace("/", "_")
+        }
+        return .Some(ModelSpec {
+            id: leaf.clone()
+            kind: "custom"
+            hf_repo: repo
+            subdir: leaf
+            description: "Custom Hugging Face Safetensors repository"
+        })
+    }
+    .None
+}
+
+/// Construct the direct Hugging Face resolve URL for a model file.
+pub fn hf_file_url(repo: str, filename: str) -> str {
+    "https://huggingface.co/${repo}/resolve/main/${filename}"
+}
+
+/// Download a file over audited-TLS `curl -K -` into `<dest>.part` and atomically rename to `<dest>`.
+pub fn download_file_atomic(
+    url: str,
+    dest_path: str,
+    hf_token: Option<str>,
+    timeout_secs: u64,
+) needs { std.sys.Process, std.sys.Fs } fails { voice_core.VoiceError } {
+    if (try std.path.parent(dest_path)).ok() is .Some(parent) {
+        if !parent.is_empty() && !(std.sys.Fs.exists(parent) ?? false) {
+            std.sys.Fs.make_dir_all(parent) catch {
+                e => fail .NetworkFailed { detail: "cannot create directory $parent: $e" }
+            }
+        }
+    }
+    let part_path = "${dest_path}.part"
+    let cfg = std.bytes.Bytes.with_capacity(512u64)
+    cfg.push_str("fail\nsilent\nshow-error\nlocation\n")
+    cfg.push_str("max-time = ")
+    cfg.push_u64(std.num.max(10u64, timeout_secs))
+    cfg.push_str("\nurl = \"")
+    cfg.push_str(curl_quote(url))
+    cfg.push_str("\"\noutput = \"")
+    cfg.push_str(curl_quote(part_path))
+    cfg.push_str("\"\n")
+    if hf_token is .Some(tok) && !tok.trim().is_empty() {
+        cfg.push_str("header = \"Authorization: Bearer ")
+        cfg.push_str(curl_quote(tok.trim()))
+        cfg.push_str("\"\n")
+    }
+
+    let cmd = std.sys.argv_command(["curl", "-K", "-"])
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch {
+        e => fail .NetworkFailed { detail: "failed spawning curl for download: $e" }
+    }
+    let wrote = try {
+        child.write_all(cfg.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !wrote {
+        child.abort()
+        fail .NetworkFailed { detail: "failed writing curl download config" }
+    }
+    child.close_stdin()
+    let output = child.close() catch {
+        e => fail .NetworkFailed { detail: "curl download failed: $e" }
+    }
+    let ok = match output.status {
+        .Code { code } => code == 0u8
+        _ => false
+    }
+    if !ok {
+        let _ = try std.sys.Fs.remove(part_path)
+        fail .NetworkFailed { detail: "download failed for $url: ${output.stderr.trim()}" }
+    }
+    std.sys.Fs.rename(part_path, dest_path) catch {
+        e => fail .NetworkFailed { detail: "failed moving $part_path to $dest_path: $e" }
+    }
+}
+
+/// Download all required Hugging Face files (`config.json`, `tokenizer.json`, `model.safetensors`) into `dest_dir`.
+pub fn pull_hf_model(
+    spec: ModelSpec,
+    dest_dir: str,
+    force: bool,
+) -> Vec<str> needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { voice_core.VoiceError } {
+    let hf_token = std.sys.Env.var("HF_TOKEN")
+    let files: Vec<str> = ["config.json", "tokenizer.json", "model.safetensors"]
+    let pulled: Vec<str> = []
+    for fname in files {
+        let target = std.path.join(dest_dir, fname)
+        if !force && (std.sys.Fs.exists(target) ?? false) {
+            continue
+        }
+        let url = hf_file_url(spec.hf_repo, fname)
+        download_file_atomic(url, target, hf_token, 600u64)?
+        pulled.push(fname.clone())
+    }
+    pulled
+}

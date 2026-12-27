@@ -1,0 +1,309 @@
+namespace voice_os
+
+/// Build the platform-appropriate command that streams raw 16 kHz mono s16le PCM to stdout.
+pub fn build_capture_command(info: PlatformInfo) -> Option<std.sys.Command> {
+    if info.capture_tool == "pw-cat" {
+        return .Some(std.sys.argv_command([
+            "pw-cat", "--record", "--raw", "--latency", "20ms", "--rate", "16000", "--channels", "1", "--format", "s16", "-"
+        ]))
+    }
+    if info.capture_tool == "parec" {
+        return .Some(std.sys.argv_command([
+            "parec", "--raw", "--rate=16000", "--channels=1", "--format=s16le"
+        ]))
+    }
+    if info.capture_tool == "arecord" {
+        return .Some(std.sys.argv_command([
+            "arecord", "-q", "-t", "raw", "-f", "S16_LE", "-r", "16000", "-c", "1", "-"
+        ]))
+    }
+    if info.capture_tool == "rec" {
+        return .Some(std.sys.argv_command([
+            "rec", "-q", "-t", "raw", "-r", "16000", "-c", "1", "-b", "16", "-e", "signed-integer", "-"
+        ]))
+    }
+    if info.capture_tool == "ffmpeg" {
+        match info.os {
+            .MacOs => return .Some(std.sys.argv_command([
+                "ffmpeg", "-loglevel", "quiet", "-f", "avfoundation", "-i", ":0", "-ar", "16000", "-ac", "1", "-f", "s16le", "pipe:1"
+            ]))
+            .Windows => return .Some(std.sys.argv_command([
+                "ffmpeg", "-loglevel", "quiet", "-f", "dshow", "-i", "audio=default", "-ar", "16000", "-ac", "1", "-f", "s16le", "pipe:1"
+            ]))
+            _ => return .Some(std.sys.argv_command([
+                "ffmpeg", "-loglevel", "quiet", "-f", "pulse", "-i", "default", "-ar", "16000", "-ac", "1", "-f", "s16le", "pipe:1"
+            ]))
+        }
+    }
+    .None
+}
+
+/// Options controlling one live microphone recording session.
+@derive(Copy)
+pub struct RecordOptions {
+    pub whisper_mode: bool = false
+    pub think_mode: bool = false
+    /// Maximum utterance duration in milliseconds before auto-stopping.
+    pub max_duration_ms: u64 = 30000u64
+    /// Maximum wait in milliseconds for speech to begin before timing out cleanly.
+    pub idle_timeout_ms: u64 = 10000u64
+    /// Stop automatically once VAD detects end-of-speech.
+    pub stop_on_silence: bool = true
+}
+
+pub fn RecordOptions.default() -> RecordOptions {
+    RecordOptions {}
+}
+
+/// Record 16 kHz mono f32 audio from the system microphone with live Whisper AGC and pure-Blood VAD.
+pub fn record_microphone(
+    info: PlatformInfo,
+    options: RecordOptions,
+) -> Vec<f32> needs { std.sys.Process, std.sys.Clock } fails { voice_core.VoiceError } {
+    let .Some(cmd) = build_capture_command(info) else {
+        fail .AudioCaptureFailed {
+            detail: "no supported audio capture tool found (install pipewire pw-cat, pulseaudio parec, alsa arecord, sox rec, or ffmpeg)"
+        }
+    }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch {
+        e => fail .AudioCaptureFailed { detail: "failed starting ${info.capture_tool}: $e" }
+    }
+
+    let frontend_cfg = if options.whisper_mode {
+        voice_dsp.FrontendConfig.whisper()
+    } else {
+        voice_dsp.FrontendConfig.default()
+    }
+    let frontend = voice_dsp.AudioFrontend.new(frontend_cfg)
+
+    let vad_cfg = if options.whisper_mode {
+        voice_dsp.VadConfig.whisper_mode()
+    } else if options.think_mode {
+        voice_dsp.VadConfig.think_mode()
+    } else {
+        voice_dsp.VadConfig.default()
+    }
+    let vad = voice_dsp.Vad.new(vad_cfg)
+
+    let captured: Vec<f32> = []
+    let raw_buf = std.bytes.Bytes.with_capacity(4096u64)
+    let frame_bytes = voice_dsp.FRAME_SAMPLES_20MS * 2u64
+    let timer = std.time.Timer.start()
+    let speech_seen = false
+    let settled = false
+    let settle_streak = 0u32
+    let settled_at_ms = 0u64
+    let voiced_frames = 0u32
+
+    while timer.elapsed_ms() < options.max_duration_ms {
+        if settled && !speech_seen && options.stop_on_silence && (timer.elapsed_ms() - settled_at_ms) >= options.idle_timeout_ms {
+            break
+        }
+        let n = child.read_stdout_within(mut raw_buf, 150000000u64) catch {
+            std.sys.IoError { kind: .TimedOut, .. } => continue
+            std.sys.IoError { kind: .WouldBlock, .. } => continue
+            std.sys.IoError { .. } => break
+        }
+        if n == 0u64 {
+            let exited = child.try_wait() catch { std.sys.IoError { .. } => .Some(.Unknown) }
+            if exited is .Some(_) {
+                break
+            }
+            continue
+        }
+
+        while raw_buf.len() >= frame_bytes {
+            let chunk = raw_buf.view_range(0u64, frame_bytes)
+            let frame = voice_dsp.pcm_i16le_to_f32(chunk)
+            raw_buf.consume(frame_bytes)
+            let raw_dc = std.f32.abs(voice_dsp.frame_dc_mean(frame))
+            let _ = frontend.process_in_place(mut frame.view_of_mut())
+
+            // Wait for hardware audio codec power-save DC rail pop to finish settling before arming VAD.
+            if !settled {
+                if raw_dc < 0.08f32 {
+                    settle_streak += 1u32
+                } else {
+                    settle_streak = 0u32
+                }
+                if settle_streak >= 4u32 || timer.elapsed_ms() >= 1500u64 {
+                    settled = true
+                    settled_at_ms = timer.elapsed_ms()
+                    vad.reset()
+                    notify_desktop(info, "Bloody Voice — Speak Now", "Mic ready; pause ~0.9s when finished.")
+                }
+                continue
+            }
+
+            let ev = vad.process_frame(frame)
+            match ev {
+                .SpeechStart => {
+                    speech_seen = true
+                    voiced_frames += 1u32
+                    let pre = vad.take_pre_roll()
+                    for s in pre {
+                        captured.push(s)
+                    }
+                    for s in frame {
+                        captured.push(s)
+                    }
+                }
+                .Speaking => {
+                    voiced_frames += 1u32
+                    for s in frame {
+                        captured.push(s)
+                    }
+                }
+                .SpeechEnd => {
+                    for s in frame {
+                        captured.push(s)
+                    }
+                    if options.stop_on_silence && speech_seen {
+                        child.abort()
+                        if voiced_frames < 5u32 {
+                            return []
+                        }
+                        return voice_dsp.normalize_utterance(captured)
+                    }
+                }
+                .Silence => {
+                    if !options.stop_on_silence {
+                        for s in frame {
+                            captured.push(s)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    child.abort()
+    if captured.len() == 0u64 {
+        return []
+    }
+    voice_dsp.normalize_utterance(captured)
+}
+
+/// Persistent warm microphone capture stream kept open by the daemon for 0 ms instant dictation start.
+/// Linear because it owns the live OS capture `IoChild`; consume via `WarmMic.close(move m)`.
+pub struct WarmMic {
+    priv child: std.sys.IoChild
+    priv raw_buf: std.bytes.Bytes
+    priv frontend: voice_dsp.AudioFrontend
+    priv pre_roll: voice_dsp.AudioRing
+    pub settled: bool
+    pub eof: bool
+    pub last_rms: f32
+    pub settle_ms: u64
+}
+
+/// Open a persistent capture process and wait once for any hardware codec wake-up DC transient to settle.
+pub fn WarmMic.open(info: PlatformInfo, whisper_mode: bool) -> WarmMic needs { std.sys.Process, std.sys.Clock } fails { voice_core.VoiceError } {
+    let .Some(cmd) = build_capture_command(info) else {
+        fail .AudioCaptureFailed {
+            detail: "no supported audio capture tool found (install pw-cat, parec, arecord, rec, or ffmpeg)"
+        }
+    }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch {
+        e => fail .AudioCaptureFailed { detail: "failed starting warm ${info.capture_tool}: $e" }
+    }
+    let frontend_cfg = if whisper_mode {
+        voice_dsp.FrontendConfig.whisper()
+    } else {
+        voice_dsp.FrontendConfig.default()
+    }
+    let frontend = voice_dsp.AudioFrontend.new(frontend_cfg)
+    let raw_buf = std.bytes.Bytes.with_capacity(8192u64)
+    let pre_roll = voice_dsp.AudioRing.with_capacity(4800u64) // 300ms warm pre-roll
+    let frame_bytes = voice_dsp.FRAME_SAMPLES_20MS * 2u64
+    let timer = std.time.Timer.start()
+    let settled = false
+    let settle_streak = 0u32
+    let eof = false
+    let last_rms = 0.0f32
+
+    // Settle the hardware codec ONCE at startup so subsequent triggers start in 0 ms.
+    while !settled && timer.elapsed_ms() < 1800u64 {
+        let n = child.read_stdout_within(mut raw_buf, 100000000u64) catch {
+            std.sys.IoError { kind: .TimedOut, .. } => continue
+            std.sys.IoError { kind: .WouldBlock, .. } => continue
+            std.sys.IoError { .. } => { eof = true; break }
+        }
+        if n == 0u64 {
+            let exited = child.try_wait() catch { std.sys.IoError { .. } => .Some(.Unknown) }
+            if exited is .Some(_) {
+                eof = true
+                break
+            }
+            continue
+        }
+        while raw_buf.len() >= frame_bytes {
+            let chunk = raw_buf.view_range(0u64, frame_bytes)
+            let frame = voice_dsp.pcm_i16le_to_f32(chunk)
+            raw_buf.consume(frame_bytes)
+            let raw_dc = std.f32.abs(voice_dsp.frame_dc_mean(frame))
+            last_rms = frontend.process_in_place(mut frame.view_of_mut())
+            if raw_dc < 0.08f32 {
+                settle_streak += 1u32
+            } else {
+                settle_streak = 0u32
+            }
+            if settle_streak >= 4u32 {
+                settled = true
+                break
+            }
+        }
+    }
+    if !settled && !eof {
+        settled = true
+    }
+
+    WarmMic {
+        child
+        raw_buf
+        frontend
+        pre_roll
+        settled
+        eof
+        last_rms
+        settle_ms: timer.elapsed_ms()
+    }
+}
+
+/// Pump one 20 ms processed frame (320 samples @ 16 kHz) from the warm microphone stream.
+pub fn WarmMic.pump_frame(mut m: WarmMic, timeout_ns: u64) -> Option<Vec<f32>> {
+    let frame_bytes = voice_dsp.FRAME_SAMPLES_20MS * 2u64
+    if m.raw_buf.len() < frame_bytes {
+        let n = m.child.read_stdout_within(mut m.raw_buf, timeout_ns) catch {
+            std.sys.IoError { kind: .TimedOut, .. } => return .None
+            std.sys.IoError { kind: .WouldBlock, .. } => return .None
+            std.sys.IoError { .. } => { m.eof = true; return .None }
+        }
+        if n == 0u64 {
+            let exited = m.child.try_wait() catch { std.sys.IoError { .. } => .Some(.Unknown) }
+            if exited is .Some(_) {
+                m.eof = true
+            }
+            return .None
+        }
+    }
+    if m.raw_buf.len() < frame_bytes {
+        return .None
+    }
+    let chunk = m.raw_buf.view_range(0u64, frame_bytes)
+    let frame = voice_dsp.pcm_i16le_to_f32(chunk)
+    m.raw_buf.consume(frame_bytes)
+    m.last_rms = m.frontend.process_in_place(mut frame.view_of_mut())
+    m.pre_roll.push_slice(frame)
+    .Some(move frame)
+}
+
+/// Read the latest buffered warm pre-roll samples (~300 ms) so instant triggers never clip the first syllable.
+pub fn WarmMic.snapshot_pre_roll(m: WarmMic) -> Vec<f32> {
+    m.pre_roll.to_vec()
+}
+
+/// Stop and clean up the persistent microphone capture process.
+pub fn WarmMic.close(move m: WarmMic) needs { std.sys.Process } {
+    m.child.abort()
+}

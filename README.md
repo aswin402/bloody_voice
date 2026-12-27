@@ -23,7 +23,7 @@
     <a href="#getting-started"><strong>Explore the docs »</strong></a>
     <br />
     <br />
-    <a href="CHANGELOG.md">Changelog (v0.0.2)</a>
+    <a href="CHANGELOG.md">Changelog (v0.0.3)</a>
     &middot;
     <a href="https://github.com/aswin402/bloody_voice/issues/new?labels=bug">Report Bug</a>
     &middot;
@@ -54,6 +54,7 @@
     <li>
       <a href="#usage">Usage</a>
       <ul>
+        <li><a href="#desktop-app--system-bar-toggle">Desktop App &amp; System Bar Toggle</a></li>
         <li><a href="#floating-pill-ui">Floating Pill UI</a></li>
         <li><a href="#local-model-switcher">Local Model Switcher</a></li>
         <li><a href="#cli--online-providers">CLI &amp; Online Providers</a></li>
@@ -85,6 +86,7 @@ Instead of wrapping Electron, Python, ONNX Runtime, or `whisper.cpp`, every laye
   3. **Ephemeral GNOME Portal Fallback** — Auto-opens silently via rotating `restore_token` for non-IME apps (e.g., Electron/Obsidian) and auto-closes after 8 s idle so GNOME's top-bar indicator disappears automatically.
   4. **Smart Hybrid Auto-Paste + Clipboard Restore** — Instant `Ctrl+V` / `Ctrl+Shift+V` paste for long paragraphs and emoji while preserving your previous clipboard.
   5. **Cross-Platform Adapters** — `wtype`, `xdotool`, `wl-copy`/`xclip`, macOS `pbcopy` + `osascript`, and Windows PowerShell `SendKeys`.
+- **One-Click System Bar Toggle &amp; Native Desktop App (`bloody-voice app`)** — Toggle Bloody Voice **ON / OFF** right from your system notification bar (just like Wi-Fi &amp; Bluetooth) with zero browser extensions or third-party tray libs: pure-GIO D-Bus `StatusNotifierItem` on Linux (Ubuntu GNOME, KDE Plasma, XFCE, Waybar/Hyprland/Sway), native Win32 `Shell_NotifyIconW` on Windows, plus a built-in **GNOME 45–50 Quick Settings Pill** (`bloody-voice app install`). Toggling **OFF** stops the daemon and closes the microphone completely.
 - **Minimal Floating Pill UI** — Frameless native GTK3 + Cairo capsule with a **zero-allocation 512-point FFT voice-synced 7-bar diamond waveform** (`6 µs/frame` — still in silence, reactive to live speech bands), Record/Stop circle, and customizable `∨` dropdown (themes, sizes, opacity, waveform styles, live model switching, and background model downloads).
 - **Local-First &amp; Online-Ready** — Combine offline Moonshine + Tier-0 (`<1 ms` filler, stutter, phrase-loop, backtracking, snippet, personal dictionary, and `@filename` code tagging) or local SLMs with optional online providers (**Groq**, **Deepgram Nova-3**, **OpenAI**, **Cerebras**, **Fireworks**, **Ollama**).
 
@@ -118,8 +120,8 @@ Strict compile-time capability isolation (`caps`) guarantees offline audio and M
 | `pkg/voice_config` | `[.Fs, .Env, .Clock]` | Cross-platform JSON config, UI customization settings, model directory discovery, env API-key lookup, local JSONL history &amp; WPM analytics |
 | `pkg/voice_net` | `[.Net, .Process, .Fs, .Env, .Clock, .Random]` | Multipart WAV builder, HTTP/1.1 + localhost Ollama TCP, audited-TLS `curl -K -` transport, Hugging Face atomic model downloader, cloud ASR/LLM providers |
 | `pkg/voice_os` | `[.Fs, .Process, .Env, .Net, .Clock]` | Platform detection, pure-Blood Linux `evdev` &amp; `/dev/uinput` 24-byte event codecs, IBus bus discovery, persistent `WarmMic`, Unix IPC, OS injection &amp; workspace scan |
-| `pkg/voice_ui` | `[]` + thin OS `Ffi` | Native GTK3 + Cairo floating capsule pill, IBus D-Bus engine bridge, `/dev/uinput` ioctl shim, ephemeral GNOME RemoteDesktop Portal bridge (plus macOS/Windows stubs) |
-| `app/bloody-voice` | App host | `bloody-voice` CLI, warm IPC &amp; evdev daemons, unified `CursorCascade`, floating pill runner, live ANSI HUD, SIMD benchmarks |
+| `pkg/voice_ui` | `[]` + thin OS `Ffi` | Native GTK3 + Cairo floating capsule pill, pure-GIO Linux `StatusNotifierItem` &amp; Windows `Shell_NotifyIconW` system tray, IBus D-Bus engine, `/dev/uinput` shim, ephemeral GNOME Portal bridge |
+| `app/bloody-voice` | App host | `bloody-voice` CLI, unified Desktop App controller (`app`), desktop &amp; GNOME Quick Settings Pill installer (`app install`), warm IPC &amp; evdev daemons, `CursorCascade`, floating pill, ANSI HUD, SIMD benchmarks |
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 
@@ -156,7 +158,7 @@ Strict compile-time capability isolation (`caps`) guarantees offline audio and M
    git clone https://github.com/aswin402/bloody_voice.git
    cd bloody_voice
    ```
-2. Run typecheck, lint, and the full 46-test suite:
+2. Run typecheck, lint, and the full 47-test suite:
    ```sh
    blood check && blood lint && blood test
    ```
@@ -169,7 +171,11 @@ Strict compile-time capability isolation (`caps`) guarantees offline audio and M
    ./bloody-voice init
    ./bloody-voice model pull moonshine-tiny --use
    ```
-5. Verify your environment:
+5. Install the Desktop App launcher, login autostart, and GNOME Quick Settings Pill (optional):
+   ```sh
+   ./bloody-voice app install
+   ```
+6. Verify your environment:
    ```sh
    ./bloody-voice doctor
    ```
@@ -178,6 +184,33 @@ Strict compile-time capability isolation (`caps`) guarantees offline audio and M
 
 <!-- USAGE EXAMPLES -->
 ## Usage
+
+### Desktop App &amp; System Bar Toggle
+
+Run Bloody Voice as a single-instance desktop app with a native **one-click ON / OFF toggle in your system notification bar** (no browser extension needed):
+
+```sh
+# Install app menu launcher, icon, login autostart (--standby), and GNOME 45–50 Quick Settings Pill
+./bloody-voice app install
+
+# Launch the Desktop App (opens system bar icon + managed warm daemon + floating pill)
+./bloody-voice app
+```
+
+- **Top-Bar System Tray Icon (works immediately on Ubuntu GNOME, KDE Plasma, XFCE, Waybar, Windows):** Click the waveform icon next to Wi-Fi/Volume to toggle **Bloody Voice: ON / OFF**, start/stop dictating, show/hide the floating pill, switch modes (`Realtime Cursor` / `Record & Text`), or quit. Turning **OFF** stops the daemon and closes the microphone completely.
+- **GNOME 45–50 Quick Settings Pill (next to Wi-Fi &amp; Bluetooth):** After logging out and back into GNOME once (required by GNOME Wayland to index newly installed extensions), enable the pill with:
+  ```sh
+  gnome-extensions enable bloody-voice@aswin402
+  ```
+- **CLI / Shortcut Controls:**
+  ```sh
+  ./bloody-voice app toggle    # Toggle ON / OFF (binds cleanly to a desktop hotkey)
+  ./bloody-voice app on|off    # Power on or cleanly shut down daemon & mic
+  ./bloody-voice app dictate   # Start / stop dictating
+  ./bloody-voice app pill      # Show / hide floating pill while staying active
+  ./bloody-voice app status    # Live JSON status snapshot
+  ./bloody-voice app uninstall # Remove desktop launcher, autostart, and GNOME extension
+  ```
 
 ### Floating Pill UI
 
@@ -259,10 +292,11 @@ export GROQ_API_KEY="gsk_..."
 - [x] Minimal native floating capsule UI with real-time voice-synced waveform &amp; full UI customization
 - [x] Native Linux IBus Engine (live underlined cursor pre-edit) + pure-Blood `/dev/uinput` + Ephemeral GNOME Portal + Hybrid Auto-Paste &amp; Clipboard Restore
 - [x] Online provider integrations (Groq, Deepgram Nova-3, OpenAI, Cerebras, Fireworks, local Ollama)
+- [x] Unified Desktop App (`bloody-voice app`), native System Notification Bar ON/OFF toggle (Linux SNI D-Bus &amp; Windows `Shell_NotifyIconW`), `.desktop` autostart installer, &amp; GNOME 45–50 Quick Settings Pill
 - [ ] Native macOS AppKit &amp; Windows Win32 floating capsule pill backends
 - [ ] Additional pure-Blood offline ASR architectures (Whisper &amp; SenseVoice)
 - [ ] Native GPU compute acceleration via Blood's `pkg/gpu`
-- [ ] Prebuilt release binaries &amp; desktop `.desktop` autostart installer
+- [ ] Prebuilt release binaries &amp; packages
 
 See the [open issues][issues-url] for a full list of proposed features and known issues.
 
@@ -326,7 +360,7 @@ Project Link: [https://github.com/aswin402/bloody_voice](https://github.com/aswi
 [issues-url]: https://github.com/aswin402/bloody_voice/issues
 [license-shield]: https://img.shields.io/github/license/aswin402/bloody_voice.svg?style=for-the-badge
 [license-url]: https://github.com/aswin402/bloody_voice/blob/main/LICENSE
-[version-shield]: https://img.shields.io/badge/version-0.0.2-0B0B0D?style=for-the-badge
+[version-shield]: https://img.shields.io/badge/version-0.0.3-0B0B0D?style=for-the-badge
 [changelog-url]: https://github.com/aswin402/bloody_voice/blob/main/CHANGELOG.md
 [Blood-shield]: https://img.shields.io/badge/Blood-v0.0.24-8B0000?style=for-the-badge
 [Blood-url]: https://github.com/anomalyco/blood

@@ -163,3 +163,44 @@ test "realtime hallucination filter suppresses low-snr phantoms and duplicate gh
     // Loud intentional "Thank you." with strong SNR and duration is preserved
     assert !should_drop_realtime_chunk("Thank you.", "", 24000u64, 24u32, 0.10f32, 0.005f32)
 }
+
+test "desktop app installer generates .desktop, svg icon, autostart, and GNOME 45-50 Quick Toggle cleanly" {
+    provide { std.sys.MemFs } {
+        let rep = install_linux_desktop_files("/home/demo", "/opt/bloody-voice", true, true)?
+        assert rep.files_written.len() == 5u64
+        assert rep.gnome_ext_dir == "/home/demo/.local/share/gnome-shell/extensions/bloody-voice@aswin402"
+
+        let desktop = std.sys.Fs.read_text("/home/demo/.local/share/applications/bloody-voice.desktop")?
+        assert desktop.contains("Name=Bloody Voice")
+        assert desktop.contains("\"/opt/bloody-voice\" app")
+        assert desktop.contains("\"/opt/bloody-voice\" app toggle")
+
+        let autostart = std.sys.Fs.read_text("/home/demo/.config/autostart/bloody-voice.desktop")?
+        assert autostart.contains("\"/opt/bloody-voice\" app --standby")
+
+        let meta = std.sys.Fs.read_text("/home/demo/.local/share/gnome-shell/extensions/bloody-voice@aswin402/metadata.json")?
+        assert meta.contains("\"50\"")
+        assert meta.contains("bloody-voice@aswin402")
+
+        let js = std.sys.Fs.read_text("/home/demo/.local/share/gnome-shell/extensions/bloody-voice@aswin402/extension.js")?
+        assert js.contains("QuickSettings.QuickToggle")
+        assert js.contains("/opt/bloody-voice")
+
+        let removed = uninstall_linux_desktop_files("/home/demo")
+        assert removed.len() == 5u64
+        assert !(std.sys.Fs.exists("/home/demo/.local/share/applications/bloody-voice.desktop") ?? true)
+    }
+
+    let snap = AppStatusSnapshot {
+        running: true
+        active: true
+        phase: "idle"
+        style: "realtime"
+        model: "moonshine-tiny"
+        pill_visible: true
+        cursor_backend: "ibus"
+    }
+    let encoded = std.json.encode<AppStatusSnapshot>(snap)
+    let decoded = std.json.decode<AppStatusSnapshot>(encoded)?
+    assert decoded == snap
+}

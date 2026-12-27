@@ -1,0 +1,637 @@
+namespace bloody_voice
+
+/// Live status JSON returned by `bloody-voice app status` (consumed by CLI and GNOME Quick Settings pill).
+@derive(std.Json, Eq, Show)
+pub struct AppStatusSnapshot {
+    pub running: bool
+    pub active: bool
+    pub phase: str
+    pub style: str
+    pub model: str
+    pub pill_visible: bool
+    pub cursor_backend: str = ""
+}
+
+/// Resolve the local Unix control socket path for the unified `bloody-voice app` controller.
+pub fn app_socket_path() -> str needs { std.sys.Env } {
+    let runtime_dir = std.sys.Env.var("XDG_RUNTIME_DIR") ?? (std.sys.Env.var("TMPDIR") ?? "/tmp")
+    std.path.join(runtime_dir, "bloody_voice_app.sock")
+}
+
+priv fn spawn_detached_self(args: Vec<str>) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    let exe = try { std.sys.Process.self_path()? } catch {
+        std.sys.IoError { .. } => "./bloody-voice"
+    }
+    let argv: Vec<str> = [exe]
+    for a in args {
+        argv.push(a.clone())
+    }
+    let cmd = std.sys.argv_command(argv)
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null
+        stdout: std.sys.Stream.Null
+        stderr: std.sys.Stream.Null
+        own_group: true
+        reset_sigpipe: true
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        e => {
+            std.sys.Stdio.eprintln("[bloody_voice] failed spawning helper: $e")
+            return false
+        }
+    }
+    match child.detach() {
+        .Ok(_) => true
+        .Err(std.sys.IoDetachError { child: leftover, error }) => {
+            leftover.abort()
+            std.sys.Stdio.eprintln("[bloody_voice] warning: detach failed: $error")
+            false
+        }
+    }
+}
+
+priv fn spawn_managed_daemon() -> Option<std.sys.IoChild> needs { std.sys.Process, std.sys.Stdio } {
+    let exe = try { std.sys.Process.self_path()? } catch {
+        std.sys.IoError { .. } => "./bloody-voice"
+    }
+    let cmd = std.sys.argv_command([exe, "daemon"])
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null
+        stdout: std.sys.Stream.Null
+        stderr: std.sys.Stream.Null
+        own_group: true
+        reset_sigpipe: true
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        e => {
+            std.sys.Stdio.eprintln("[bloody_voice] failed starting managed daemon: $e")
+            return .None
+        }
+    }
+    .Some(move child)
+}
+
+priv fn replace_managed_daemon(
+    mut managed: Option<std.sys.IoChild>,
+    move next: Option<std.sys.IoChild>,
+) needs { std.sys.Process } {
+    match std.mem.replace(mut managed, move next) {
+        .Some(old) => old.abort()
+        .None => {}
+    }
+}
+
+priv fn ensure_managed_daemon(
+    info: voice_os.PlatformInfo,
+    mut managed: Option<std.sys.IoChild>,
+) needs {
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Stdio,
+} {
+    // Reap if a previous managed child exited on its own.
+    let cur = std.mem.replace(mut managed, .None)
+    match cur {
+        .Some(child) => {
+            let exited = (try child.try_wait()).ok() ?? .None
+            if exited.is_none() {
+                replace_managed_daemon(mut managed, .Some(move child))
+                return
+            }
+            let _ = try child.close_exit()
+        }
+        .None => {}
+    }
+    if (std.sys.Fs.exists(info.ipc_socket_path) ?? false) {
+        if (try voice_os.send_ipc_command(info.ipc_socket_path, .Status)).is_ok() {
+            return
+        }
+    }
+    replace_managed_daemon(mut managed, spawn_managed_daemon())
+}
+
+priv fn stop_and_reap_daemon(
+    info: voice_os.PlatformInfo,
+    mut managed: Option<std.sys.IoChild>,
+) needs {
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Clock,
+} {
+    if (std.sys.Fs.exists(info.ipc_socket_path) ?? false) {
+        let _ = try voice_os.send_ipc_command(info.ipc_socket_path, .Quit)
+    }
+    let taken = std.mem.replace(mut managed, .None)
+    match taken {
+        .Some(child) => {
+            // Give daemon up to 400ms to flush/exit cleanly, then reap without leaving a <defunct> zombie.
+            let exited = false
+            for _ in 0..20 {
+                let st = (try child.try_wait()).ok() ?? .None
+                if st.is_some() {
+                    exited = true
+                    break
+                }
+                std.time.sleep(std.time.millis(20i64))
+            }
+            if exited {
+                let _ = try child.close_exit()
+            } else {
+                child.abort()
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn stop_daemon_cleanly(info: voice_os.PlatformInfo) needs {
+    std.sys.Fs,
+    std.sys.Unix,
+    std.sys.Net,
+} {
+    if (std.sys.Fs.exists(info.ipc_socket_path) ?? false) {
+        let _ = try voice_os.send_ipc_command(info.ipc_socket_path, .Quit)
+    }
+}
+
+/// Handle `bloody-voice app [start|--standby|on|off|toggle|dictate|pill|status|quit|install|uninstall]`.
+pub fn cmd_app(args: [str]) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Stdio,
+    voice_ui.PillBackend,
+    voice_ui.TrayBackend,
+} {
+    let sub = if args.len() >= 2u64 { voice_core.ascii_lower(args[1].trim()) } else { "start" }
+
+    if sub == "install" {
+        return cmd_app_install(args)
+    }
+    if sub == "uninstall" {
+        return cmd_app_uninstall()
+    }
+
+    let info = voice_os.detect_platform()
+    let app_sock = app_socket_path()
+
+    if sub == "status" {
+        if (try voice_os.send_ipc_raw(app_sock, "status")).ok() is .Some(reply) && !reply.is_empty() {
+            write_line(reply)
+            return 0u8
+        }
+        // Fallback: check if a standalone daemon is active even without `bloody-voice app`.
+        let cfg = load_cfg()
+        let mdl = voice_config.model_dir_basename(voice_config.resolve_moonshine_dir(cfg))
+        let daemon_hud = (try voice_os.send_ipc_command(info.ipc_socket_path, .HudState)).ok()
+        let snap = if daemon_hud is .Some(raw) && !raw.is_empty() {
+            if (try std.json.decode<DaemonHudSnapshot>(raw)).ok() is .Some(d) {
+                AppStatusSnapshot {
+                    running: false
+                    active: true
+                    phase: d.phase
+                    style: d.dictation_style
+                    model: d.model
+                    pill_visible: false
+                    cursor_backend: d.cursor_backend
+                }
+            } else {
+                AppStatusSnapshot { running: false, active: false, phase: "off", style: cfg.dictation_style, model: mdl, pill_visible: false }
+            }
+        } else {
+            AppStatusSnapshot { running: false, active: false, phase: "off", style: cfg.dictation_style, model: mdl, pill_visible: false }
+        }
+        write_line(std.json.encode<AppStatusSnapshot>(snap))
+        return 0u8
+    }
+
+    if sub == "on" {
+        if (try voice_os.send_ipc_raw(app_sock, "on")).ok() is .Some(reply) && !reply.is_empty() {
+            write_line(reply)
+            return 0u8
+        }
+        if spawn_detached_self(["app", "start"]) {
+            write_line("on")
+            return 0u8
+        }
+        return 1u8
+    }
+
+    if sub == "off" {
+        if (try voice_os.send_ipc_raw(app_sock, "off")).ok() is .Some(reply) && !reply.is_empty() {
+            write_line(reply)
+            return 0u8
+        }
+        stop_daemon_cleanly(info)
+        write_line("off")
+        return 0u8
+    }
+
+    if sub == "toggle" {
+        if (try voice_os.send_ipc_raw(app_sock, "toggle")).ok() is .Some(reply) && !reply.is_empty() {
+            write_line(reply)
+            return 0u8
+        }
+        // Not running yet: if standalone daemon is running, turn it off; otherwise launch desktop app ON!
+        if (try voice_os.send_ipc_command(info.ipc_socket_path, .Status)).is_ok() {
+            stop_daemon_cleanly(info)
+            write_line("off")
+            return 0u8
+        }
+        if spawn_detached_self(["app", "start"]) {
+            write_line("on")
+            return 0u8
+        }
+        return 1u8
+    }
+
+    if sub == "dictate" || sub == "pill" || sub == "quit" {
+        if (try voice_os.send_ipc_raw(app_sock, sub)).ok() is .Some(reply) && !reply.is_empty() {
+            write_line(reply)
+            return 0u8
+        }
+        if sub == "dictate" {
+            let _ = spawn_detached_self(["app", "start"])
+            write_line("starting")
+            return 0u8
+        }
+        if sub == "quit" {
+            stop_daemon_cleanly(info)
+            write_line("bye")
+            return 0u8
+        }
+        write_line("not_running")
+        return 1u8
+    }
+
+    // Default: start (or wake existing instance of) the unified Desktop App!
+    let start_standby = sub == "--standby" || sub == "--off"
+    for idx in 1..args.len() {
+        if args[idx] == "--standby" || args[idx] == "--off" {
+            start_standby = true
+        }
+    }
+
+    // Single-instance check: if app is already running, simply turn it ON (unless launched with --standby).
+    if (try voice_os.send_ipc_raw(app_sock, "status")).is_ok() {
+        if !start_standby {
+            let _ = try voice_os.send_ipc_raw(app_sock, "on")
+        }
+        std.sys.Stdio.eprintln("[bloody_voice] Desktop app is already running (activated).")
+        return 0u8
+    }
+
+    run_desktop_app(!start_standby)
+}
+
+/// Run the unified single-instance Desktop App:
+/// System Notification Bar / Tray ON-OFF toggle + Managed Warm Daemon + Minimal Floating Pill.
+pub fn run_desktop_app(start_active: bool) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Stdio,
+    voice_ui.PillBackend,
+    voice_ui.TrayBackend,
+} {
+    let info = voice_os.detect_platform()
+    let app_sock = app_socket_path()
+    if (std.sys.Fs.exists(app_sock) ?? false) {
+        let _ = try std.sys.Fs.remove(app_sock)
+    }
+    let listener = std.sys.Unix.listen(app_sock, 16i32) catch {
+        e => {
+            std.sys.Stdio.eprintln("bloody-voice app: failed listening on $app_sock: $e")
+            return 1u8
+        }
+    }
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    defer {
+        std.sys.Net.close_quiet(move listener)
+        let _ = try std.sys.Fs.remove(app_sock)
+    }
+
+    // Open native System Notification Bar / Tray toggle (Ubuntu/KDE/Waybar SNI D-Bus, Windows Shell_NotifyIcon).
+    let tray = match voice_ui.SystemTray.open() {
+        .Some(t) => move t
+        .None => voice_ui.SystemTray.inactive()
+    }
+    defer tray.close()
+
+    // Open native Floating Pill (hidden whenever master power is OFF or user hides the pill).
+    let pill_opt = voice_ui.FloatingPill.open()
+    let has_pill = pill_opt.is_some()
+    let .Some(pill) = pill_opt else {
+        std.sys.Stdio.eprintln("bloody-voice app: could not open native desktop UI (is DISPLAY or WAYLAND_DISPLAY set?)")
+        return 1u8
+    }
+    let _ = has_pill
+    defer pill.close()
+
+    let cfg = load_cfg()
+    pill.set_appearance(appearance_from_config(cfg))
+    pill.set_models(build_pill_model_menu(cfg))
+
+    let power_on = start_active
+    let pill_visible = true
+    let managed_daemon: Option<std.sys.IoChild> = .None
+    defer {
+        stop_and_reap_daemon(info, mut managed_daemon)
+        match move managed_daemon {
+            .Some(rem) => rem.abort()
+            .None => {}
+        }
+    }
+    let last_state = voice_ui.PillState {
+        phase: if power_on { "idle" } else { "offline" }
+        offline: true
+        dictation_style: cfg.dictation_style.clone()
+        model: voice_config.model_dir_basename(voice_config.resolve_moonshine_dir(cfg))
+        cleaner: cfg.cleaner_provider.clone()
+        bars: Vec.filled<u8>(14u64, 0u8)
+    }
+
+    if power_on {
+        ensure_managed_daemon(info, mut managed_daemon)
+        pill.set_visible(pill_visible)
+    } else {
+        pill.set_visible(false)
+    }
+    pill.update(last_state)
+    tray.update(voice_ui.TrayState {
+        active: power_on
+        phase: if power_on { "idle" } else { "offline" }
+        dictation_style: cfg.dictation_style.clone()
+        pill_visible: power_on && pill_visible
+        model: last_state.model.clone()
+    })
+
+    std.sys.Stdio.eprintln("[bloody_voice] Desktop App ready (tray=${tray.is_open()}, active=$power_on, sock=$app_sock)")
+
+    let poll_timer = std.time.Timer.start()
+    let menu_timer = std.time.Timer.start()
+    let quit_requested = false
+
+    while !quit_requested {
+        // 1. Handle local app control commands (from GNOME Quick Settings Pill, desktop actions, or CLI).
+        if voice_os.try_accept_ipc(listener) is .Some(client) {
+            let raw_cmd = voice_core.ascii_lower(voice_os.recv_ipc_raw(client))
+            if raw_cmd == "status" {
+                let snap = AppStatusSnapshot {
+                    running: true
+                    active: power_on
+                    phase: if power_on { last_state.phase.clone() } else { "off" }
+                    style: cfg.dictation_style.clone()
+                    model: last_state.model.clone()
+                    pill_visible: power_on && pill_visible
+                    cursor_backend: last_state.cursor_backend.clone()
+                }
+                voice_os.reply_ipc(client, std.json.encode<AppStatusSnapshot>(snap))
+            } else if raw_cmd == "on" {
+                if !power_on {
+                    power_on = true
+                    ensure_managed_daemon(info, mut managed_daemon)
+                    pill.set_visible(pill_visible)
+                } else if !pill_visible {
+                    pill_visible = true
+                    pill.set_visible(true)
+                }
+                voice_os.reply_ipc(client, "on")
+            } else if raw_cmd == "off" {
+                if power_on {
+                    power_on = false
+                    stop_and_reap_daemon(info, mut managed_daemon)
+                    pill.set_visible(false)
+                    last_state.phase = "offline"
+                    last_state.rms_level = 0u8
+                    last_state.bars = Vec.filled<u8>(14u64, 0u8)
+                }
+                voice_os.reply_ipc(client, "off")
+            } else if raw_cmd == "toggle" {
+                if power_on {
+                    power_on = false
+                    stop_and_reap_daemon(info, mut managed_daemon)
+                    pill.set_visible(false)
+                    last_state.phase = "offline"
+                    last_state.rms_level = 0u8
+                    last_state.bars = Vec.filled<u8>(14u64, 0u8)
+                    voice_os.reply_ipc(client, "off")
+                } else {
+                    power_on = true
+                    ensure_managed_daemon(info, mut managed_daemon)
+                    pill.set_visible(pill_visible)
+                    voice_os.reply_ipc(client, "on")
+                }
+            } else if raw_cmd == "dictate" {
+                if !power_on {
+                    power_on = true
+                    ensure_managed_daemon(info, mut managed_daemon)
+                    pill.set_visible(pill_visible)
+                    voice_os.reply_ipc(client, "on")
+                } else {
+                    let reply = (try voice_os.send_ipc_command(info.ipc_socket_path, .Toggle)).ok() ?? "starting"
+                    voice_os.reply_ipc(client, reply)
+                }
+            } else if raw_cmd == "pill" {
+                pill_visible = !pill_visible
+                pill.set_visible(power_on && pill_visible)
+                voice_os.reply_ipc(client, if pill_visible { "shown" } else { "hidden" })
+            } else if raw_cmd == "quit" {
+                stop_and_reap_daemon(info, mut managed_daemon)
+                voice_os.reply_ipc(client, "bye")
+                quit_requested = true
+            } else {
+                voice_os.reply_ipc(client, "ignored")
+            }
+            std.sys.Net.close_quiet(move client)
+        }
+
+        // 2. Poll warm daemon at 50 Hz ONLY when Bloody Voice is toggled ON (0% polling when OFF!).
+        if power_on && poll_timer.elapsed_ms() >= 20u64 {
+            poll_timer = std.time.Timer.start()
+            if (try voice_os.send_ipc_command(info.ipc_socket_path, .HudState)).ok() is .Some(hud_raw) && !hud_raw.is_empty() {
+                if (try std.json.decode<DaemonHudSnapshot>(hud_raw)).ok() is .Some(parsed) {
+                    last_state = voice_ui.PillState {
+                        phase: parsed.phase
+                        offline: parsed.offline
+                        cursor_ready: parsed.cursor_ready
+                        cursor_backend: parsed.cursor_backend
+                        dictation_style: parsed.dictation_style
+                        rms_level: parsed.rms_level
+                        elapsed_ms: parsed.elapsed_ms
+                        wpm: parsed.wpm
+                        bars: parsed.bars
+                        model: parsed.model
+                        cleaner: parsed.cleaner
+                        preview: parsed.last_text
+                    }
+                }
+            } else {
+                last_state.phase = "idle"
+                last_state.rms_level = 0u8
+                last_state.bars = Vec.filled<u8>(14u64, 0u8)
+            }
+            pill.update(last_state)
+        }
+
+        // 3. Refresh tray icon/menu state cleanly (C side deduplicates unchanged states!).
+        tray.update(voice_ui.TrayState {
+            active: power_on
+            phase: if power_on { last_state.phase.clone() } else { "offline" }
+            dictation_style: cfg.dictation_style.clone()
+            pill_visible: power_on && pill_visible
+            model: last_state.model.clone()
+        })
+
+        // 4. Periodically refresh installed models when active.
+        if power_on && menu_timer.elapsed_ms() >= 2500u64 {
+            menu_timer = std.time.Timer.start()
+            cfg = load_cfg()
+            pill.set_models(build_pill_model_menu(cfg))
+        }
+
+        // 5. Handle System Bar / Tray clicks (1-click ON/OFF like Wi-Fi & Bluetooth!).
+        match tray.step() {
+            .None => {}
+            .PowerToggle => {
+                if power_on {
+                    power_on = false
+                    stop_and_reap_daemon(info, mut managed_daemon)
+                    pill.set_visible(false)
+                    last_state.phase = "offline"
+                    last_state.rms_level = 0u8
+                    last_state.bars = Vec.filled<u8>(14u64, 0u8)
+                    voice_os.notify_desktop(info, "Bloody Voice — OFF", "Microphone closed. Click the top-bar icon to activate anytime.")
+                } else {
+                    power_on = true
+                    ensure_managed_daemon(info, mut managed_daemon)
+                    pill.set_visible(pill_visible)
+                    voice_os.notify_desktop(info, "Bloody Voice — ON", "Voice dictation ready.")
+                }
+            }
+            .ToggleDictation => {
+                if !power_on {
+                    power_on = true
+                    ensure_managed_daemon(info, mut managed_daemon)
+                    pill.set_visible(pill_visible)
+                } else {
+                    let _ = try voice_os.send_ipc_command(info.ipc_socket_path, .Toggle)
+                }
+            }
+            .PillToggle => {
+                pill_visible = !pill_visible
+                pill.set_visible(power_on && pill_visible)
+            }
+            .SetDictationStyle { style } => {
+                cfg = load_cfg()
+                cfg.dictation_style = style.clone()
+                last_state.dictation_style = style.clone()
+                pill.update(last_state)
+                persist_ui_config(cfg, info, power_on)
+            }
+            .Quit => {
+                stop_and_reap_daemon(info, mut managed_daemon)
+                quit_requested = true
+            }
+        }
+
+        // 6. Pump GTK Floating Pill events & dropdown actions.
+        let p_action = pill.step()
+        match p_action {
+            .None => {}
+            .Toggle => {
+                if power_on {
+                    let _ = try voice_os.send_ipc_command(info.ipc_socket_path, .Toggle)
+                }
+            }
+            .Cancel => {
+                if power_on {
+                    let _ = try voice_os.send_ipc_command(info.ipc_socket_path, .Cancel)
+                }
+            }
+            .Replay => {
+                if power_on {
+                    let _ = try voice_os.send_ipc_command(info.ipc_socket_path, .Replay)
+                }
+            }
+            .AuthPortal => {
+                if power_on {
+                    voice_os.notify_desktop(info, "Bloody Voice — Allow Keyboard Control", "In GNOME's prompt, toggle 'Remote Interaction' ON and click 'Share' once.")
+                    let _ = try voice_os.send_ipc_command(info.ipc_socket_path, .AuthPortal)
+                }
+            }
+            .SetDictationStyle { style } => {
+                cfg = load_cfg()
+                cfg.dictation_style = style.clone()
+                last_state.dictation_style = style.clone()
+                pill.update(last_state)
+                persist_ui_config(cfg, info, power_on)
+            }
+            .SwitchModel { target } => {
+                cfg = load_cfg()
+                let _ = save_and_reload_model_switch(mut cfg, target)
+                pill.set_models(build_pill_model_menu(cfg))
+            }
+            .PullModel { id } => {
+                spawn_background_model_pull(info, id)
+            }
+            .SetTheme { theme } => {
+                cfg = load_cfg()
+                cfg.ui_theme = theme
+                pill.set_appearance(appearance_from_config(cfg))
+                persist_ui_config(cfg, info, false)
+            }
+            .SetSize { size } => {
+                cfg = load_cfg()
+                cfg.ui_size = size
+                pill.set_appearance(appearance_from_config(cfg))
+                persist_ui_config(cfg, info, false)
+            }
+            .SetOpacity { opacity } => {
+                cfg = load_cfg()
+                cfg.ui_opacity = opacity
+                pill.set_appearance(appearance_from_config(cfg))
+                persist_ui_config(cfg, info, false)
+            }
+            .SetWaveStyle { wave } => {
+                cfg = load_cfg()
+                cfg.ui_wave_style = wave
+                pill.set_appearance(appearance_from_config(cfg))
+                persist_ui_config(cfg, info, false)
+            }
+            .ToggleAlwaysOnTop => {
+                cfg = load_cfg()
+                cfg.ui_always_on_top = !cfg.ui_always_on_top
+                pill.set_appearance(appearance_from_config(cfg))
+                persist_ui_config(cfg, info, false)
+            }
+            .Quit => {
+                // Closing from the floating pill turns Bloody Voice OFF cleanly while keeping the system bar toggle ready!
+                if tray.is_open() {
+                    power_on = false
+                    stop_and_reap_daemon(info, mut managed_daemon)
+                    pill.set_visible(false)
+                    last_state.phase = "offline"
+                    voice_os.notify_desktop(info, "Bloody Voice — OFF", "Click the top-bar icon anytime to turn back ON.")
+                } else {
+                    stop_and_reap_daemon(info, mut managed_daemon)
+                    quit_requested = true
+                }
+            }
+        }
+
+        std.time.sleep(std.time.millis(if power_on { 14i64 } else { 40i64 }))
+    }
+
+    0u8
+}

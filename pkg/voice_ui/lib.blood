@@ -26,6 +26,7 @@ pub extern service PillBackend {
         preview: std.ffi.CStr,
     ) = "bv_pill_set_state"
     fn set_models(models_newline: std.ffi.CStr) = "bv_pill_set_models"
+    fn set_visible(visible: i32) = "bv_pill_set_visible"
     fn step() -> i32 = "bv_pill_step"
     fn take_command(mut buf: [u8]) -> i32 = "bv_pill_take_command"
     fn close() = "bv_pill_close"
@@ -260,6 +261,14 @@ pub fn FloatingPill.set_models(pill: FloatingPill, entries: [str]) needs { PillB
         let list_c = std.ffi.CStr.from_str(joined) catch { std.Malformed { .. } => c"" }
         PillBackend.set_models(list_c)
     }
+}
+
+/// Show or hide the floating pill window without tearing down the GTK session.
+pub fn FloatingPill.set_visible(pill: FloatingPill, visible: bool) needs { PillBackend } {
+    if !pill.active {
+        return
+    }
+    PillBackend.set_visible(if visible { 1i32 } else { 0i32 })
 }
 
 /// Pump one non-blocking GUI animation/event frame (~30 FPS) and return any user click or dropdown action.
@@ -520,5 +529,119 @@ pub fn UinputKeyboard.close(move u: UinputKeyboard) needs { UinputBackend } {
     let UinputKeyboard { ready } = move u
     if ready {
         UinputBackend.close()
+    }
+}
+
+/// Thin C ABI surface for the native cross-platform System Bar / Notification Area toggle
+/// (`tray_sni.c` D-Bus StatusNotifierItem on Linux, `tray_win.c` Shell_NotifyIconW on Windows).
+pub extern service TrayBackend {
+    fn open() -> i32 = "bv_tray_open"
+    fn set_state(
+        active: i32,
+        phase_code: i32,
+        style_code: i32,
+        pill_visible: i32,
+        model: std.ffi.CStr,
+    ) = "bv_tray_set_state"
+    fn step() -> i32 = "bv_tray_step"
+    fn take_command(mut buf: [u8]) -> i32 = "bv_tray_take_command"
+    fn close() = "bv_tray_close"
+}
+
+/// User interactions triggered from the System Notification Bar / Tray icon & menu.
+@derive(Eq, Show)
+pub enum TrayAction {
+    None
+    PowerToggle
+    ToggleDictation
+    PillToggle
+    SetDictationStyle { style: str }
+    Quit
+}
+
+/// Live visual state mirrored to the System Bar / Notification Area icon & tooltip.
+@derive(Eq, Show)
+pub struct TrayState {
+    pub active: bool = true
+    pub phase: str = "idle"
+    pub dictation_style: str = "realtime"
+    pub pill_visible: bool = true
+    pub model: str = "moonshine-tiny"
+}
+
+/// Parse a raw command string emitted by the System Bar / Tray into a typed `TrayAction`.
+pub fn parse_tray_command(raw: str) -> TrayAction {
+    let cmd = raw.trim()
+    if cmd.is_empty() { return .None }
+    if cmd == "power_toggle" { return .PowerToggle }
+    if cmd == "toggle" { return .ToggleDictation }
+    if cmd == "pill_toggle" { return .PillToggle }
+    if cmd == "quit" { return .Quit }
+    if cmd.starts_with("mode:") {
+        let val = slice_after_prefix(cmd, 5u64)
+        if val == "realtime" || val == "record" {
+            return .SetDictationStyle { style: val }
+        }
+    }
+    .None
+}
+
+/// Owned handle to a live native System Bar / Tray toggle (linear so D-Bus/Win32 tray is always unregistered).
+pub linear struct SystemTray {
+    priv active: bool
+}
+
+pub fn SystemTray.open() -> Option<SystemTray> needs { TrayBackend } {
+    if TrayBackend.open() != 0i32 {
+        return .None
+    }
+    .Some(SystemTray { active: true })
+}
+
+pub fn SystemTray.inactive() -> SystemTray {
+    SystemTray { active: false }
+}
+
+pub fn SystemTray.is_open(t: SystemTray) -> bool {
+    t.active
+}
+
+pub fn SystemTray.update(t: SystemTray, state: TrayState) needs { TrayBackend } {
+    if !t.active {
+        return
+    }
+    let clean_model = sanitize_c_text(state.model)
+    provide { std.mem.Arena } {
+        let m_c = std.ffi.CStr.from_str(clean_model) catch { std.Malformed { .. } => c"moonshine" }
+        TrayBackend.set_state(
+            if state.active { 1i32 } else { 0i32 },
+            encode_phase_code(state.phase),
+            encode_style_code(state.dictation_style),
+            if state.pill_visible { 1i32 } else { 0i32 },
+            m_c,
+        )
+    }
+}
+
+pub fn SystemTray.step(t: SystemTray) -> TrayAction needs { TrayBackend } {
+    if !t.active {
+        return .None
+    }
+    if TrayBackend.step() == 0i32 {
+        return .None
+    }
+    let buf = Vec.filled<u8>(128u64, 0u8)
+    let n = TrayBackend.take_command(mut buf.view_of_mut())
+    if n <= 0i32 {
+        return .None
+    }
+    let take_len = std.num.min(n.to_u64(), buf.len())
+    parse_tray_command(std.text.from_utf8_lossy(buf[0..take_len]))
+}
+
+pub fn SystemTray.close(move t: SystemTray) needs { TrayBackend } {
+    let SystemTray { active } = move t
+    if active {
+        TrayBackend.close()
     }
 }

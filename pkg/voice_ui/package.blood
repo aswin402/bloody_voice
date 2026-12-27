@@ -3,9 +3,9 @@ Package {
     version: "0.0.2"
     caps: []
     ffi: Ffi {
-        symbols: ["bv_pill_*", "bv_portal_*", "bv_ibus_*", "bv_uinput_*"]
+        symbols: ["bv_pill_*", "bv_tray_*", "bv_portal_*", "bv_ibus_*", "bv_uinput_*"]
         linux: Link {
-            c_sources: ["gtk_pill.c", "portal_input.c", "ibus_bridge.c", "uinput_ioctl.c"]
+            c_sources: ["gtk_pill.c", "tray_sni.c", "portal_input.c", "ibus_bridge.c", "uinput_ioctl.c"]
             c_flags: [
                 "-I/usr/include/gtk-3.0"
                 "-I/usr/include/pango-1.0"
@@ -46,7 +46,8 @@ Package {
             c_sources: ["stub_pill.c"]
         }
         windows: Link {
-            c_sources: ["stub_pill.c"]
+            c_sources: ["stub_pill.c", "tray_win.c"]
+            libs: ["user32", "shell32", "gdi32"]
         }
     }
 }

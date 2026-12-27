@@ -33,4 +33,12 @@ test "pill encodings and dropdown command parser cover modes, models, and UI cus
     assert parse_pill_command("ui:wave:dots") == .SetWaveStyle { wave: "dots" }
     assert parse_pill_command("ui:ontop:toggle") == .ToggleAlwaysOnTop
     assert parse_pill_command("quit") == .Quit
+
+    assert parse_tray_command("power_toggle") == .PowerToggle
+    assert parse_tray_command("toggle") == .ToggleDictation
+    assert parse_tray_command("pill_toggle") == .PillToggle
+    assert parse_tray_command("mode:realtime") == .SetDictationStyle { style: "realtime" }
+    assert parse_tray_command("mode:record") == .SetDictationStyle { style: "record" }
+    assert parse_tray_command("quit") == .Quit
+    assert parse_tray_command("") == .None
 }

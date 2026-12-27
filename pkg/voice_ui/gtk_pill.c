@@ -928,6 +928,18 @@ void bv_pill_set_models(const char *models_newline_cstr) {
     }
 }
 
+void bv_pill_set_visible(int32_t visible) {
+    if (!g_pill.opened || g_pill.window == NULL) return;
+    if (visible) {
+        gtk_widget_show_all(g_pill.window);
+        if (g_pill.always_on_top) {
+            gtk_window_set_keep_above(GTK_WINDOW(g_pill.window), TRUE);
+        }
+    } else {
+        gtk_widget_hide(g_pill.window);
+    }
+}
+
 int32_t bv_pill_step(void) {
     if (!g_pill.opened || !g_pill.alive) {
         return 1;

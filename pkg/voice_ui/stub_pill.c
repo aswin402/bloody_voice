@@ -42,6 +42,10 @@ void bv_pill_set_models(const char *models_newline_cstr) {
     (void)models_newline_cstr;
 }
 
+void bv_pill_set_visible(int32_t visible) {
+    (void)visible;
+}
+
 int32_t bv_pill_step(void) {
     return 1;
 }
@@ -96,3 +100,13 @@ void bv_ibus_close(void) {}
 int32_t bv_uinput_open(void) { return -1; }
 int32_t bv_uinput_write_events(const uint8_t *bytes, size_t len) { (void)bytes; (void)len; return -1; }
 void bv_uinput_close(void) {}
+
+#ifndef _WIN32
+int32_t bv_tray_open(void) { return -1; }
+void bv_tray_set_state(int32_t active, int32_t phase_code, int32_t style_code, int32_t pill_visible, const char *model_cstr) {
+    (void)active; (void)phase_code; (void)style_code; (void)pill_visible; (void)model_cstr;
+}
+int32_t bv_tray_step(void) { return 0; }
+int32_t bv_tray_take_command(uint8_t *buf, size_t len) { (void)buf; (void)len; return 0; }
+void bv_tray_close(void) {}
+#endif

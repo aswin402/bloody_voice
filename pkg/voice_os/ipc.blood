@@ -48,6 +48,38 @@ pub fn IpcCommand.from_wire(line: str) -> Option<IpcCommand> {
     .None
 }
 
+/// Send an arbitrary single-line command to a local Unix domain socket and read the trimmed reply.
+pub fn send_ipc_raw(socket_path: str, payload: str) -> str needs { std.sys.Unix, std.sys.Net } fails { voice_core.VoiceError } {
+    let fd = std.sys.Unix.connect(socket_path) catch {
+        e => fail .NetworkFailed { detail: "cannot connect to $socket_path: $e" }
+    }
+    defer std.sys.Net.close_quiet(move fd)
+
+    let wire = "${payload.trim()}\n"
+    std.sys.Net.send(fd, std.bytes.of_str(wire)) catch {
+        e => fail .NetworkFailed { detail: "failed sending IPC message: $e" }
+    }
+    let _ = try std.sys.Net.shutdown_write(fd)
+
+    let reply = std.bytes.Bytes.with_capacity(256u64)
+    while true {
+        let got = std.sys.Net.recv_upto(fd, mut reply, 1024u64) catch {
+            std.sys.IoError { .. } => break
+        }
+        if got == 0u64 {
+            break
+        }
+    }
+    std.text.from_utf8_lossy(reply.view_of()).trim()
+}
+
+/// Read one raw single-line command from an accepted Unix socket connection.
+pub fn recv_ipc_raw(fd: std.os.Fd) -> str needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.with_capacity(128u64)
+    let _ = try std.sys.Net.recv_upto(fd, mut buf, 128u64)
+    std.text.from_utf8_lossy(buf.view_of()).trim()
+}
+
 /// Send an IPC command to a running `bloody-voice daemon` over its Unix socket and read the reply.
 pub fn send_ipc_command(socket_path: str, cmd: IpcCommand) -> str needs { std.sys.Unix, std.sys.Net } fails { voice_core.VoiceError } {
     let fd = std.sys.Unix.connect(socket_path) catch {

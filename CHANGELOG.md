@@ -4,6 +4,32 @@ All notable user-facing changes to **bloody_voice** are documented in this file.
 
 ---
 
+## v0.0.3 — 2026-12-27
+
+Adds a standalone cross-platform **Desktop App** (`bloody-voice app`) with a **one-click ON / OFF toggle right in your system notification bar** (like Wi-Fi &amp; Bluetooth) — eliminating any need for browser or IDE extensions while giving you instant mic kill-switch control across every app on your machine.
+
+### ✨ New Features
+
+- **Unified Single-Instance Desktop App (`bloody-voice app`):** Launches the system bar toggle, minimal floating capsule pill, and managed warm `bloody-voice daemon` together with a single command (`bloody-voice app` or `--standby` at login).
+- **Native Cross-Platform System Bar / Tray Toggle (Zero Extra Dependencies):**
+  - **Linux (`pkg/voice_ui/tray_sni.c`):** Pure GIO D-Bus `org.kde.StatusNotifierItem` + `com.canonical.dbusmenu` implementation with Cairo-rendered dynamic 24×24 waveform icons (gray = OFF, white capsule = ON, crimson = Listening, amber = Transcribing) and quick menu (`Bloody Voice: ON/OFF`, `Start/Stop Dictating`, `Floating Pill`, `Realtime Cursor`, `Record & Text`, active model, `Quit`). Works immediately on Ubuntu GNOME (`ubuntu-appindicators`), KDE Plasma, XFCE, and Waybar/Hyprland/Sway without installing `libayatana-appindicator`.
+  - **Windows (`pkg/voice_ui/tray_win.c`):** Native Win32 `Shell_NotifyIconW` notification area icon and popup menu.
+- **Built-In GNOME 45–50 Quick Settings Pill:** `bloody-voice app install` installs a native ESM `QuickSettings.QuickToggle` + `SystemIndicator` extension (`bloody-voice@aswin402`) that adds a **Bloody Voice** toggle pill directly inside GNOME's top-right Quick Settings panel next to Wi-Fi and Bluetooth.
+- **Cross-Platform Desktop Installer (`bloody-voice app install` / `uninstall`):** Installs the scalable SVG app icon, freedesktop `.desktop` Applications Menu launcher (with right-click quick actions), login autostart entry (`--standby`), GNOME Quick Settings extension on Linux, and macOS LaunchAgent `.plist`.
+- **Desktop App CLI Controls:** Added `bloody-voice app [start|--standby|on|off|toggle|dictate|pill|status|quit|install|uninstall]` over `$XDG_RUNTIME_DIR/bloody_voice_app.sock` returning structured JSON status (`AppStatusSnapshot`).
+
+### 🔧 Improvements &amp; Fixes
+
+- **Clean Hardware Mic Kill-Switch &amp; Zero Zombie Processes:** Toggling **OFF** stops and reaps the managed `std.sys.IoChild` daemon cleanly (`0` `<defunct>` processes across repeated ON/OFF cycles), closes the PipeWire microphone completely, hides the floating pill (`FloatingPill.set_visible(false)`), and drops HUD polling to zero.
+- **Pill Close-to-Standby Behavior:** Closing the floating pill while the system tray is active cleanly powers Bloody Voice OFF into standby rather than exiting the tray icon, so one click brings it right back.
+
+### 🔧 Verification
+
+- Full 10-package workspace passes `blood check`, `blood lint` (0 errors), and `blood test` (**47/47 tests**).
+- Verified live on Ubuntu GNOME Shell 50.1 (Wayland): `org.kde.StatusNotifierItem` live in `StatusNotifierWatcher`, 0 GNOME Shell journal errors, and 0 zombie processes across repeated `OFF → ON` cycles.
+
+---
+
 ## v0.0.2 — 2026-12-27
 
 A major real-world performance, accuracy, and stability release driven by 4 rounds of end-to-end speech benchmarking, static spill/trap profiling, and live Wayland daemon testing — making offline transcription **3.1× faster (up to 34× real-time)**, cutting peak memory usage by **41.5%**, and eliminating silence/room-noise hallucinations completely.

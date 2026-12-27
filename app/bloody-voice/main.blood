@@ -14,6 +14,8 @@ priv fn print_help() needs { std.sys.Stdio } {
         "  bloody-voice init [--force]               Write starter config.json"
         "  bloody-voice dictate [OPTIONS]            Record from mic (or --file WAV) -> clean -> inject"
         "  bloody-voice clean [OPTIONS] [TEXT...]    Run Tier-0 / LLM cleanup on text or stdin"
+        "  bloody-voice app [on|off|toggle|status|install|uninstall]"
+        "                                            Unified Desktop App with 1-click System Bar & GNOME Quick Toggle"
         "  bloody-voice daemon [--evdev [DEV]]       Start background IPC or pure-Blood evdev PTT daemon"
         "  bloody-voice ui                           Launch minimal floating Flow Bar pill UI (GTK3+Cairo)"
         "  bloody-voice trigger <CMD>                Send toggle|start|stop|cancel|command|replay|reload|hud|status|quit"
@@ -733,7 +735,7 @@ priv fn cmd_bench() -> u8 needs { std.sys.Stdio, std.tasks.Tasks } {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, voice_net.HttpTransport.Curl, voice_ui.PillBackend, voice_ui.PortalBackend, voice_ui.IbusBackend, voice_ui.UinputBackend } {
+    provide { std.sys.Host, std.tasks.PoolTasks, voice_net.HttpTransport.Curl, voice_ui.PillBackend, voice_ui.TrayBackend, voice_ui.PortalBackend, voice_ui.IbusBackend, voice_ui.UinputBackend } {
         let args = std.os.args()
         if args.len() == 0u64 {
             print_help()
@@ -783,6 +785,9 @@ pub fn main() -> u8 {
                 return run_evdev_daemon(cfg, info, evdev_path)
             }
             return run_ipc_daemon(cfg, info)
+        }
+        if sub == "app" {
+            return cmd_app(args)
         }
         if sub == "ui" {
             return run_floating_ui()

@@ -1,0 +1,415 @@
+namespace bloody_voice
+
+pub const GNOME_EXT_UUID: str = "bloody-voice@aswin402"
+
+/// Minimal crisp vector app icon installed for desktop launchers (matches `assets/logo.svg`).
+pub fn desktop_app_icon_svg() -> str {
+    """
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <rect x="8" y="8" width="112" height="112" rx="28" fill="#0B0B0D"/>
+  <rect x="9.5" y="9.5" width="109" height="109" rx="26.5" fill="none" stroke="#FFFFFF" stroke-opacity="0.16" stroke-width="2"/>
+  <g stroke="#FFFFFF" stroke-linecap="round" stroke-width="7">
+    <line x1="28" y1="60" x2="28" y2="68"/>
+    <line x1="40" y1="48" x2="40" y2="80"/>
+    <line x1="52" y1="36" x2="52" y2="92"/>
+    <line x1="64" y1="26" x2="64" y2="102" stroke="#FF3B4E"/>
+    <line x1="76" y1="36" x2="76" y2="92"/>
+    <line x1="88" y1="48" x2="88" y2="80"/>
+    <line x1="100" y1="60" x2="100" y2="68"/>
+  </g>
+</svg>
+"""
+}
+
+/// Generate a freedesktop `.desktop` launcher entry for Linux App Grids and Login Autostart.
+pub fn build_linux_desktop_entry(exe_path: str, icon_path: str, autostart_standby: bool) -> str {
+    let exec_cmd = if autostart_standby {
+        "\"$exe_path\" app --standby"
+    } else {
+        "\"$exe_path\" app"
+    }
+    let lines: Vec<str> = [
+        "[Desktop Entry]"
+        "Type=Application"
+        "Version=1.0"
+        "Name=Bloody Voice"
+        "GenericName=Offline Voice Dictation"
+        "Comment=Fast native pure-Blood voice dictation with one-click system bar toggle"
+        "Exec=$exec_cmd"
+        "Icon=$icon_path"
+        "Terminal=false"
+        "Categories=Utility;Audio;Accessibility;"
+        "Keywords=voice;dictation;speech;microphone;wispr;whisper;moonshine;"
+        "StartupNotify=false"
+        "Actions=ToggleOnOff;ToggleDictate;"
+        ""
+        "[Desktop Action ToggleOnOff]"
+        "Name=Turn Bloody Voice ON / OFF"
+        "Exec=\"$exe_path\" app toggle"
+        ""
+        "[Desktop Action ToggleDictate]"
+        "Name=Start / Stop Dictating"
+        "Exec=\"$exe_path\" app dictate"
+    ]
+    "${std.text.join(lines, "\n")}\n"
+}
+
+/// Generate `metadata.json` for GNOME Shell 45–50 Quick Settings Pill toggle (next to Wi-Fi & Bluetooth).
+pub fn build_gnome_extension_metadata() -> str {
+    """
+{
+  "uuid": "bloody-voice@aswin402",
+  "name": "Bloody Voice Quick Toggle",
+  "description": "One-click Bloody Voice dictation toggle pill inside GNOME Quick Settings right next to Wi-Fi and Bluetooth.",
+  "shell-version": ["45", "46", "47", "48", "49", "50"],
+  "version": 2,
+  "url": "https://github.com/aswin402/bloody_voice"
+}
+"""
+}
+
+/// Generate modern ESM `extension.js` for GNOME Shell 45–50 Quick Settings (`QuickToggle` + `SystemIndicator`).
+pub fn build_gnome_extension_js(exe_path: str) -> str {
+    let safe_exe = exe_path.replace("\\", "\\\\").replace("'", "\\'")
+    """
+import GObject from 'gi://GObject';
+import Gio from 'gi://Gio';
+import GLib from 'gi://GLib';
+import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+import * as QuickSettings from 'resource:///org/gnome/shell/ui/quickSettings.js';
+import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
+
+const BV_EXE = '${safe_exe}';
+
+function runAsync(argv, onDone) {
+    try {
+        const proc = Gio.Subprocess.new(
+            argv,
+            Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_SILENCE
+        );
+        proc.communicate_utf8_async(null, null, (p, res) => {
+            try {
+                const [, stdout] = p.communicate_utf8_finish(res);
+                if (onDone) onDone((stdout || '').trim());
+            } catch (_e) {
+                if (onDone) onDone('');
+            }
+        });
+    } catch (_e) {
+        if (onDone) onDone('');
+    }
+}
+
+const BloodyVoiceToggle = GObject.registerClass(
+class BloodyVoiceToggle extends QuickSettings.QuickToggle {
+    _init(onSync) {
+        super._init({
+            title: 'Bloody Voice',
+            subtitle: 'Off',
+            iconName: 'audio-input-microphone-symbolic',
+            toggleMode: false,
+        });
+        this._onSync = onSync;
+        this.connect('clicked', () => {
+            const next = !this.checked;
+            this.checked = next;
+            this.subtitle = next ? 'Starting…' : 'Off';
+            runAsync([BV_EXE, 'app', 'toggle'], () => {
+                if (this._onSync) this._onSync();
+            });
+        });
+    }
+});
+
+const BloodyVoiceIndicator = GObject.registerClass(
+class BloodyVoiceIndicator extends QuickSettings.SystemIndicator {
+    _init() {
+        super._init();
+        this._indicator = this._addIndicator();
+        this._indicator.iconName = 'audio-input-microphone-symbolic';
+        this._indicator.visible = false;
+
+        this._toggle = new BloodyVoiceToggle(() => {
+            this._scheduleRefresh(350);
+            this._scheduleRefresh(1100);
+        });
+        this.quickSettingsItems.push(this._toggle);
+        this._timers = [];
+        this.syncStatus();
+    }
+
+    _scheduleRefresh(ms) {
+        const id = GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, () => {
+            this._timers = this._timers.filter(t => t !== id);
+            this.syncStatus();
+            return GLib.SOURCE_REMOVE;
+        });
+        this._timers.push(id);
+    }
+
+    syncStatus() {
+        runAsync([BV_EXE, 'app', 'status'], (out) => {
+            if (!out || !this._toggle) return;
+            try {
+                const s = JSON.parse(out);
+                const active = !!s.active;
+                this._toggle.checked = active;
+                this._indicator.visible = active;
+                if (!active) {
+                    this._toggle.subtitle = 'Off';
+                } else if (s.phase === 'listening') {
+                    this._toggle.subtitle = 'Listening…';
+                } else if (s.phase === 'transcribing') {
+                    this._toggle.subtitle = 'Transcribing…';
+                } else {
+                    this._toggle.subtitle = s.style === 'realtime' ? 'Realtime' : 'Ready';
+                }
+            } catch (_e) {
+                this._toggle.checked = false;
+                this._toggle.subtitle = 'Off';
+                this._indicator.visible = false;
+            }
+        });
+    }
+
+    destroy() {
+        for (const id of this._timers) {
+            GLib.source_remove(id);
+        }
+        this._timers = [];
+        this.quickSettingsItems.forEach(item => item.destroy());
+        super.destroy();
+    }
+});
+
+export default class BloodyVoiceQuickToggleExtension extends Extension {
+    enable() {
+        this._indicator = new BloodyVoiceIndicator();
+        Main.panel.statusArea.quickSettings.addExternalIndicator(this._indicator);
+        this._menuSig = Main.panel.statusArea.quickSettings.menu.connect(
+            'open-state-changed',
+            (_menu, open) => {
+                if (open && this._indicator) {
+                    this._indicator.syncStatus();
+                }
+            }
+        );
+    }
+
+    disable() {
+        if (this._menuSig) {
+            Main.panel.statusArea.quickSettings.menu.disconnect(this._menuSig);
+            this._menuSig = null;
+        }
+        if (this._indicator) {
+            this._indicator.destroy();
+            this._indicator = null;
+        }
+    }
+}
+"""
+}
+
+/// Generate a macOS LaunchAgent `.plist` for login autostart in standby mode.
+pub fn build_macos_launch_agent_plist(exe_path: str) -> str {
+    """
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.bloodyvoice.app</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>${exe_path}</string>
+    <string>app</string>
+    <string>--standby</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+</dict>
+</plist>
+"""
+}
+
+/// Result summary of installing the Bloody Voice desktop integration files under `home_dir`.
+@derive(Eq, Show)
+pub struct DesktopInstallReport {
+    pub files_written: Vec<str>
+    pub gnome_ext_dir: str
+}
+
+/// Install Linux Desktop App launcher, vector icon, optional login autostart, and optional GNOME Quick Settings Pill.
+pub fn install_linux_desktop_files(
+    home_dir: str,
+    exe_path: str,
+    enable_autostart: bool,
+    install_gnome_pill: bool,
+) -> DesktopInstallReport needs { std.sys.Fs } fails { std.sys.IoError } {
+    let written: Vec<str> = []
+
+    let icon_dir = std.path.join(home_dir, ".local/share/icons/hicolor/scalable/apps")
+    std.sys.Fs.make_dir_all(icon_dir)?
+    let icon_path = std.path.join(icon_dir, "bloody-voice.svg")
+    std.sys.write_text(icon_path, desktop_app_icon_svg())?
+    written.push(icon_path.clone())
+
+    let apps_dir = std.path.join(home_dir, ".local/share/applications")
+    std.sys.Fs.make_dir_all(apps_dir)?
+    let desktop_path = std.path.join(apps_dir, "bloody-voice.desktop")
+    std.sys.write_text(desktop_path, build_linux_desktop_entry(exe_path, icon_path, false))?
+    written.push(desktop_path)
+
+    if enable_autostart {
+        let auto_dir = std.path.join(home_dir, ".config/autostart")
+        std.sys.Fs.make_dir_all(auto_dir)?
+        let auto_path = std.path.join(auto_dir, "bloody-voice.desktop")
+        std.sys.write_text(auto_path, build_linux_desktop_entry(exe_path, icon_path, true))?
+        written.push(auto_path)
+    }
+
+    let gnome_dir = ""
+    if install_gnome_pill {
+        gnome_dir = std.path.join(home_dir, ".local/share/gnome-shell/extensions/$GNOME_EXT_UUID")
+        std.sys.Fs.make_dir_all(gnome_dir)?
+        let meta_p = std.path.join(gnome_dir, "metadata.json")
+        let js_p = std.path.join(gnome_dir, "extension.js")
+        std.sys.write_text(meta_p, build_gnome_extension_metadata())?
+        std.sys.write_text(js_p, build_gnome_extension_js(exe_path))?
+        written.push(meta_p)
+        written.push(js_p)
+    }
+
+    DesktopInstallReport { files_written: written, gnome_ext_dir: gnome_dir }
+}
+
+/// Remove installed Linux Desktop App launcher, icon, autostart entry, and GNOME Quick Settings Pill files.
+pub fn uninstall_linux_desktop_files(home_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let paths: Vec<str> = [
+        std.path.join(home_dir, ".local/share/applications/bloody-voice.desktop")
+        std.path.join(home_dir, ".config/autostart/bloody-voice.desktop")
+        std.path.join(home_dir, ".local/share/icons/hicolor/scalable/apps/bloody-voice.svg")
+        std.path.join(home_dir, ".local/share/gnome-shell/extensions/$GNOME_EXT_UUID/metadata.json")
+        std.path.join(home_dir, ".local/share/gnome-shell/extensions/$GNOME_EXT_UUID/extension.js")
+    ]
+    let removed: Vec<str> = []
+    for p in paths {
+        if (std.sys.Fs.exists(p) ?? false) {
+            if (try std.sys.Fs.remove(p)).is_ok() {
+                removed.push(p.clone())
+            }
+        }
+    }
+    let gnome_dir = std.path.join(home_dir, ".local/share/gnome-shell/extensions/$GNOME_EXT_UUID")
+    if (std.sys.Fs.exists(gnome_dir) ?? false) {
+        let _ = try std.sys.Fs.remove(gnome_dir)
+    }
+    removed
+}
+
+pub fn cmd_app_install(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let enable_autostart = true
+    let force_no_gnome = false
+    for a in args {
+        if a == "--no-autostart" { enable_autostart = false }
+        if a == "--no-gnome" { force_no_gnome = true }
+    }
+
+    let info = voice_os.detect_platform()
+    let exe = try { std.sys.Process.self_path()? } catch {
+        std.sys.IoError { .. } => "./bloody-voice"
+    }
+    let home = std.sys.Env.var("HOME") ?? (std.sys.Env.var("USERPROFILE") ?? "")
+    if home.is_empty() {
+        std.sys.Stdio.eprintln("error: HOME directory environment variable is not set")
+        return 1u8
+    }
+
+    match info.os {
+        .Linux => {
+            let is_gnome = !force_no_gnome && voice_core.ascii_lower(info.desktop).contains("gnome")
+            let report = install_linux_desktop_files(home, exe, enable_autostart, is_gnome) catch {
+                e => {
+                    std.sys.Stdio.eprintln("app install failed: $e")
+                    return 1u8
+                }
+            }
+            write_line("Installed Bloody Voice Desktop App:")
+            for f in report.files_written {
+                write_line("  + $f")
+            }
+            if is_gnome && !report.gnome_ext_dir.is_empty() {
+                // Attempt to enable the GNOME Quick Settings pill immediately.
+                let cmd = std.sys.argv_command(["gnome-extensions", "enable", GNOME_EXT_UUID])
+                let enabled = match (try std.sys.Process.run_status(cmd)).ok() {
+                    .Some(out) => match out.status {
+                        .Code { code } => code == 0u8
+                        _ => false
+                    }
+                    .None => false
+                }
+                write_line("")
+                if enabled {
+                    write_line("GNOME Quick Settings Pill enabled! Open your top-right Wi-Fi/Bluetooth menu to see 'Bloody Voice'.")
+                } else {
+                    write_line("GNOME Quick Settings Pill installed at ${report.gnome_ext_dir}")
+                    write_line("NOTE (GNOME Wayland): Log out and back in once so GNOME Shell discovers the new Quick Toggle,")
+                    write_line("then enable it with: gnome-extensions enable $GNOME_EXT_UUID")
+                    write_line("Meanwhile, the native Top-Bar System Tray toggle works immediately when running `bloody-voice app`!")
+                }
+            }
+            write_line("")
+            write_line("Launch anytime from your Applications menu ('Bloody Voice') or run:")
+            write_line("  $exe app")
+            0u8
+        }
+        .MacOs => {
+            let plist_dir = std.path.join(home, "Library/LaunchAgents")
+            let res = try {
+                if enable_autostart {
+                    std.sys.Fs.make_dir_all(plist_dir)?
+                    let plist_p = std.path.join(plist_dir, "com.bloodyvoice.app.plist")
+                    std.sys.write_text(plist_p, build_macos_launch_agent_plist(exe))?
+                    write_line("Installed macOS LaunchAgent: $plist_p")
+                }
+                write_line("Start anytime with: $exe app")
+                0u8
+            } catch {
+                e => {
+                    std.sys.Stdio.eprintln("macOS install failed: $e")
+                    1u8
+                }
+            }
+            res
+        }
+        .Windows => {
+            write_line("Windows Desktop App ready!")
+            write_line("  Run with native System Tray toggle (next to Wi-Fi/Volume): $exe app")
+            write_line("  Pin to Start Menu or copy a shortcut into shell:startup for autostart.")
+            0u8
+        }
+        _ => {
+            std.sys.Stdio.eprintln("Unsupported OS for desktop app install.")
+            1u8
+        }
+    }
+}
+
+pub fn cmd_app_uninstall() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.is_empty() {
+        std.sys.Stdio.eprintln("error: HOME is not set")
+        return 1u8
+    }
+    let _ = try std.sys.Process.run_status(std.sys.argv_command(["gnome-extensions", "disable", GNOME_EXT_UUID]))
+    let removed = uninstall_linux_desktop_files(home)
+    if removed.len() == 0u64 {
+        write_line("No Bloody Voice desktop files were installed.")
+    } else {
+        write_line("Removed Bloody Voice Desktop App files:")
+        for p in removed {
+            write_line("  - $p")
+        }
+    }
+    0u8
+}

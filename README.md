@@ -23,7 +23,7 @@
     <a href="#getting-started"><strong>Explore the docs »</strong></a>
     <br />
     <br />
-    <a href="CHANGELOG.md">Changelog (v0.0.3)</a>
+    <a href="CHANGELOG.md">Changelog (v0.0.4)</a>
     &middot;
     <a href="https://github.com/aswin402/bloody_voice/issues/new?labels=bug">Report Bug</a>
     &middot;
@@ -71,14 +71,14 @@
 <!-- ABOUT THE PROJECT -->
 ## About The Project
 
-**bloody_voice** brings Wispr Flow-style voice-to-text dictation directly into your active cursor across editors, terminals, browsers, and note apps — compiled into a single **~1.9 MB native executable** running at **~89 MB steady-state RAM** written from scratch in the [Blood](https://github.com/anomalyco/blood) programming language.
+**bloody_voice** brings Wispr Flow-style voice-to-text dictation directly into your active cursor across editors, terminals, browsers, and note apps — compiled into a single **~2.0 MB native executable** running at **~92 MB steady-state RAM** and **0.25% idle Desktop App CPU** written from scratch in the [Blood](https://github.com/anomalyco/blood) programming language.
 
-Instead of wrapping Electron, Python, ONNX Runtime, or `whisper.cpp`, every layer — DSP, VAD, zero-alloc FFT spectrum analysis, streaming Safetensors/GGUF weight loading, multi-core `F16C`/`Q8_0`/`Q4_0` SIMD neural inference, Hugging Face tokenization, text cleanup, model management, and cursor routing — is written natively in Blood with strict compile-time capability isolation (`caps` in `package.blood`).
+Instead of wrapping Electron, Python, ONNX Runtime, or `whisper.cpp`, every layer — Hann-sinc DSP, adaptive VAD, zero-alloc FFT spectrum analysis, streaming Safetensors/GGUF weight loading, BLIS-style 3×4 register-tiled `F16C`/`Q8_0`/`Q4_0` AVX2 SIMD neural inference, AVX2 vectorized activations, $O(L \log L)$ min-heap BPE tokenization, text cleanup, model management, and cursor routing — is written natively in Blood with strict compile-time capability isolation (`caps` in `package.blood`).
 
 ### Key Highlights
 
-- **100% Pure-Blood Offline ML Engine** — Runs Hugging Face **Moonshine Tiny/Base** ASR and **Qwen / SmolLM / Llama** cleanup SLMs via zero-copy streaming `.safetensors` with multi-core `PoolTasks`, hardware `F16C` (`f16x8.to_f32` + `f32x8.fma`), L3-resident `Q8_0` (`vpmaddwd`), Im2Col SIMD `Conv1d`, and precomputed RoPE (**33–152 ms** live utterances; **34× faster than real time** on CPU).
-- **0 ms Instant Trigger &amp; Zero Silence Hallucinations** — Keeps both the PipeWire microphone stream (300 ms pre-roll) and active ASR/SLM weights warm at **~89 MB RSS**, while adaptive percentile speech gating + silence trimming eliminates `"You"` / `"Oh"` / duplicate ghost hallucinations (`0/4` on silence, room hiss, and keyboard clicks).
+- **100% Pure-Blood Offline ML Engine** — Runs Hugging Face **Moonshine Tiny/Base** ASR and **Qwen / SmolLM / Llama** cleanup SLMs via zero-copy streaming `.safetensors` with multi-core `PoolTasks`, **3×4 register-tiled L2-blocked `F16C` GEMM**, zero-Im2Col token-major `Conv1d`, FMA-accumulated `Q8_0`/`Q4_0`, 8-wide AVX2 `exp`/`gelu`/`tanh`/`silu`/`softmax`, 4-query-tiled attention, head-major GQA `KvCache`, and precomputed RoPE (**21–84 ms** live utterances; **up to 68× faster than real time** on CPU).
+- **0 ms Instant Trigger, 0.25% Idle CPU &amp; Zero Silence Hallucinations** — Keeps both the PipeWire microphone stream (300 ms pre-roll) and active ASR/SLM weights warm at **~92 MB RSS**, gates Cairo redraws to **0 draws/sec when idle**, and pairs temporal RMS modulation gating with silence trimming to eliminate ghost hallucinations (`0/4` on silence, room hiss, and keyboard clicks).
 - **Record &amp; Text + Realtime Cursor Modes** — Switch with one click between full-utterance **Record &amp; Text** and Wispr Flow-style **Realtime Cursor** streaming with **320 ms** live underlined pre-edit previews.
 - **Unified Native Cursor Injection Cascade (Zero Popups on GNOME Wayland)** — Automatically picks the cleanest backend per focused window:
   1. **Native IBus Engine** — Dynamic D-Bus registration with live **underlined pre-edit text** right at your cursor and atomic full-UTF-8/emoji commits (zero Remote Desktop prompt, zero orange top-bar indicator, zero `sudo`).
@@ -92,19 +92,20 @@ Instead of wrapping Electron, Python, ONNX Runtime, or `whisper.cpp`, every laye
 
 ### Real-World Benchmarks
 
-Measured on AMD Ryzen 7 7730U (CPU-only, `moonshine-tiny`, native `blood build --opt 3`, zero GPU / zero `whisper.cpp`):
+Measured on AMD Ryzen 7 7730U (CPU-only, `moonshine-tiny`, native `blood build --release --opt 3`, zero GPU / zero `whisper.cpp`; `v0.0.3` vs `v0.0.4` measured strictly interleaved under identical CPU frequency &amp; governor):
 
-| Benchmark | `v0.0.1` | `v0.0.2` | Improvement |
-| :--- | ---: | ---: | ---: |
-| **Short speech (`1.4–1.5 s` WAV)** | `88–161 ms` | **`33–36 ms`** | **2.4×–4.9× faster** |
-| **Padded silence (`4.1 s` WAV)** | `240 ms` | **`61 ms`** | **3.9× faster** |
-| **5 s real human speech** | `333 ms` | **`152 ms`** | **2.2× faster** (33× real-time) |
-| **10 s real human speech** | `960 ms` | **`341 ms`** | **2.8× faster** (29× real-time) |
-| **29.4 s real human speech** | `4,933 ms` | **`1,422 ms`** | **3.5× faster** (21× real-time) |
-| **Cold model load (median)** | `350 ms` | **`175 ms`** | **2.0× faster** |
-| **Peak RSS (cold load + infer) / Live daemon** | `183.7 MB` | **`107.5 MB` / `89.4 MB`** | **-41.5% RAM** |
-| **Silence / room noise / click hallucinations** | `4 / 4` | **`0 / 4`** | **100% eliminated** |
-| **50 Hz 512-pt FFT voice spectrum** | — | **`6 µs/frame`** | **0.03% of 20 ms frame** |
+| Benchmark | `v0.0.1` | `v0.0.3` | `v0.0.4` | Improvement vs `v0.0.1` (`v0.0.3`) |
+| :--- | ---: | ---: | ---: | :--- |
+| **Short speech (`1.43 s` WAV)** | `88–161 ms` | `29 ms` | **`21 ms`** | **4.2×–7.7×** (`1.38×`, **68× RT**) |
+| **Padded silence (`4.13 s` WAV)** | `240 ms` | `38 ms` | **`30 ms`** | **8.0×** (`1.27×`, **138× RT**) |
+| **5 s real human speech** | `333 ms` | `115 ms` | **`84 ms`** | **4.0×** (`1.37×`, **60× RT**) |
+| **10 s real human speech** | `960 ms` | `267 ms` | **`193 ms`** | **5.0×** (`1.38×`, **52× RT**) |
+| **29.4 s real human speech** | `4,933 ms` | `1,162 ms` | **`830 ms`** | **5.9×** (`1.40×`, **35.5× RT**) |
+| **`512×512` `Q8_0` / `Q4_0` SIMD** | `—` | `23 / 39 µs` | **`13 / 16 µs`** | **`1.77× / 2.44×` faster** |
+| **Desktop App steady-state idle CPU** | `—` | `1.90%` | **`0.25%`** | **7.6× lower idle CPU** (0 redraws/s) |
+| **Peak RSS (cold) / Live daemon** | `183.7 MB` | `108.3 MB` | **`108.0 MB` / `91.7 MB`** | **-41.2% RAM** |
+| **Silence / room noise / click hallucinations** | `4 / 4` | `0 / 4` | **`0 / 4`** | **100% eliminated** |
+| **50 Hz 512-pt FFT voice spectrum** | `—` | `3 µs/frame` | **`3 µs/frame`** | **0.05% of 20 ms budget** |
 
 ### Workspace Architecture
 
@@ -158,13 +159,13 @@ Strict compile-time capability isolation (`caps`) guarantees offline audio and M
    git clone https://github.com/aswin402/bloody_voice.git
    cd bloody_voice
    ```
-2. Run typecheck, lint, and the full 47-test suite:
+2. Run typecheck, lint, and the full 52-test suite:
    ```sh
    blood check && blood lint && blood test
    ```
-3. Build the optimized native executable (`~1.9 MB`):
+3. Build the optimized native executable (`~2.0 MB`):
    ```sh
-   blood build bloody_voice.main --opt 3 -o ./bloody-voice
+   blood build bloody_voice.main --release --opt 3 -o ./bloody-voice
    ```
 4. Initialize starter configuration and download the default local offline ASR model (**Moonshine Tiny**, ~108 MB disk / ~29 MB Q8_0 RAM):
    ```sh
@@ -360,7 +361,7 @@ Project Link: [https://github.com/aswin402/bloody_voice](https://github.com/aswi
 [issues-url]: https://github.com/aswin402/bloody_voice/issues
 [license-shield]: https://img.shields.io/github/license/aswin402/bloody_voice.svg?style=for-the-badge
 [license-url]: https://github.com/aswin402/bloody_voice/blob/main/LICENSE
-[version-shield]: https://img.shields.io/badge/version-0.0.3-0B0B0D?style=for-the-badge
+[version-shield]: https://img.shields.io/badge/version-0.0.4-0B0B0D?style=for-the-badge
 [changelog-url]: https://github.com/aswin402/bloody_voice/blob/main/CHANGELOG.md
 [Blood-shield]: https://img.shields.io/badge/Blood-v0.0.24-8B0000?style=for-the-badge
 [Blood-url]: https://github.com/anomalyco/blood

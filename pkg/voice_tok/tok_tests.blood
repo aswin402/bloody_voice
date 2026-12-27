@@ -67,3 +67,46 @@ test "byte-level bpe tokenizer parses array merges and round-trips encode/decode
     assert ids == [3u32, 10u32]
     assert tok.decode(ids, true) == "hi bye"
 }
+
+test "gpt2 byte-level bijection round-trips all 256 bytes, utf8 accents, tabs, and special tokens" {
+    // Verify exact 256-byte bijection property.
+    for b in 0..256u32 {
+        let cp = gpt2_byte_to_char(b.to_u8())
+        assert gpt2_char_to_byte(cp) == .Some(b.to_u8())
+    }
+    assert gpt2_byte_to_char(' ') == 0x0120u32
+    assert gpt2_byte_to_char('\n') == 0x010Au32
+    assert gpt2_byte_to_char('\t') == 0x0109u32
+
+    // Full UTF-8 + tab + special token atomic splitting in ByteLevelBpe (e.g. Qwen/SmolLM chat template).
+    let hf_json = r#"{
+        "decoder": {"type": "ByteLevel"},
+        "added_tokens": [
+            {"id": 0, "content": "<|im_start|>", "special": true},
+            {"id": 1, "content": "<|im_end|>", "special": true}
+        ],
+        "model": {
+            "vocab": {
+                "<|im_start|>": 0,
+                "<|im_end|>": 1,
+                "c": 2, "a": 3, "f": 4,
+                "Ã": 5, "©": 6,
+                "ĉ": 7, "o": 8, "k": 9,
+                "caf": 10, "Ã©": 11
+            },
+            "merges": [
+                ["c", "a"],
+                ["Ã", "©"]
+            ]
+        }
+    }"#
+    let tok = Tokenizer.from_hf_json(hf_json)?
+    assert tok.style == .ByteLevelBpe
+    assert tok.is_eos(1u32)
+
+    let ids = tok.encode("<|im_start|>caf\u{00E9}\tok<|im_end|>")
+    assert ids[0] == 0u32
+    assert ids[ids.len() - 1u64] == 1u32
+    // Non-ASCII UTF-8 'é' (C3 A9 -> Ã©) and tab ('\t' -> ĉ) round-trip cleanly with zero mojibake!
+    assert tok.decode(ids, true) == "caf\u{00E9}\tok"
+}

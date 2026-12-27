@@ -12,6 +12,7 @@
 
 #define NUM_BARS 14
 #define SHADOW_PAD 12.0
+#define CMD_RING_CAP 8
 
 #define BV_PHASE_IDLE         0
 #define BV_PHASE_LISTENING    1
@@ -43,10 +44,17 @@
 typedef struct {
     GtkWidget *window;
     GtkWidget *canvas;
+    GtkWidget *active_menu;
     GtkCssProvider *css_provider;
+    GdkCursor *cur_pointer;
+    GdkCursor *cur_grab;
+    GdkCursor *cur_default;
     int opened;
     int alive;
+    int visible;
+    int dirty;
     int menu_open;
+    int64_t last_tick_us;
 
     int hover_zone;
     int button_down;
@@ -89,7 +97,10 @@ typedef struct {
     char preview_text[256];
     char models_menu[2048];
 
-    char pending_cmd[160];
+    char cmd_ring[CMD_RING_CAP][160];
+    int cmd_head;
+    int cmd_tail;
+    int cmd_count;
 } PillCtx;
 
 static PillCtx g_pill;
@@ -185,10 +196,16 @@ static void apply_menu_css(int theme) {
 }
 
 static void queue_cmd(const char *cmd) {
-    if (cmd && cmd[0]) {
-        strncpy(g_pill.pending_cmd, cmd, sizeof(g_pill.pending_cmd) - 1);
-        g_pill.pending_cmd[sizeof(g_pill.pending_cmd) - 1] = '\0';
+    if (!cmd || !cmd[0]) return;
+    if (g_pill.cmd_count >= CMD_RING_CAP) {
+        // Drop oldest queued command if ring is full.
+        g_pill.cmd_head = (g_pill.cmd_head + 1) % CMD_RING_CAP;
+        g_pill.cmd_count--;
     }
+    strncpy(g_pill.cmd_ring[g_pill.cmd_tail], cmd, sizeof(g_pill.cmd_ring[0]) - 1);
+    g_pill.cmd_ring[g_pill.cmd_tail][sizeof(g_pill.cmd_ring[0]) - 1] = '\0';
+    g_pill.cmd_tail = (g_pill.cmd_tail + 1) % CMD_RING_CAP;
+    g_pill.cmd_count++;
 }
 
 static void cairo_rounded_rect(cairo_t *cr, double x, double y, double w, double h, double r) {
@@ -508,12 +525,26 @@ static void on_menu_cmd(GtkMenuItem *item, gpointer data) {
     queue_cmd(cmd);
 }
 
+static gboolean destroy_menu_idle(gpointer data) {
+    GtkWidget *menu = (GtkWidget *)data;
+    if (g_pill.active_menu == menu) {
+        g_pill.active_menu = NULL;
+    }
+    if (GTK_IS_WIDGET(menu)) {
+        gtk_widget_destroy(menu);
+    }
+    return G_SOURCE_REMOVE;
+}
+
 static void on_menu_deactivate(GtkMenuShell *shell, gpointer data) {
-    (void)shell; (void)data;
+    (void)data;
     g_pill.menu_open = 0;
-    if (g_pill.canvas != NULL) {
+    g_pill.dirty = 1;
+    if (g_pill.canvas != NULL && g_pill.visible) {
         gtk_widget_queue_draw(g_pill.canvas);
     }
+    // Destroy the popup GtkMenu on idle (after item "activate" signals fire) to prevent unbounded widget leaks!
+    g_idle_add(destroy_menu_idle, shell);
 }
 
 static void append_cmd_item(GtkWidget *menu, const char *label, const char *cmd) {
@@ -524,7 +555,12 @@ static void append_cmd_item(GtkWidget *menu, const char *label, const char *cmd)
 }
 
 static void show_dropdown_menu(GdkEventButton *ev) {
+    if (g_pill.active_menu != NULL && GTK_IS_WIDGET(g_pill.active_menu)) {
+        gtk_widget_destroy(g_pill.active_menu);
+        g_pill.active_menu = NULL;
+    }
     GtkWidget *menu = gtk_menu_new();
+    g_pill.active_menu = menu;
     g_signal_connect(menu, "deactivate", G_CALLBACK(on_menu_deactivate), NULL);
 
     // 1. Compact live status header.
@@ -606,10 +642,12 @@ static void show_dropdown_menu(GdkEventButton *ev) {
     // Download new local models right from the dropdown!
     GtkWidget *it_dl = gtk_menu_item_new_with_label("Download Local Model");
     GtkWidget *sub_dl = gtk_menu_new();
+    append_cmd_item(sub_dl, "Moonshine Tiny (27M Fast ASR)", "pull:moonshine-tiny");
     append_cmd_item(sub_dl, "Moonshine Base (61M ASR)", "pull:moonshine-base");
     append_cmd_item(sub_dl, "SmolLM2 135M (Fast SLM)", "pull:smollm2-135m");
     append_cmd_item(sub_dl, "SmolLM2 360M (Balanced SLM)", "pull:smollm2-360m");
     append_cmd_item(sub_dl, "Qwen2.5 0.5B (Pro SLM)", "pull:qwen2.5-0.5b");
+    append_cmd_item(sub_dl, "Qwen2.5 1.5B (Studio SLM)", "pull:qwen2.5-1.5b");
     gtk_menu_item_set_submenu(GTK_MENU_ITEM(it_dl), sub_dl);
     gtk_menu_shell_append(GTK_MENU_SHELL(sub_models), it_dl);
 
@@ -703,15 +741,17 @@ static gboolean on_motion(GtkWidget *w, GdkEventMotion *ev, gpointer data) {
     int new_zone = hit_test_zone(ev->x, ev->y);
     if (new_zone != g_pill.hover_zone) {
         g_pill.hover_zone = new_zone;
+        g_pill.dirty = 1;
         GdkWindow *gw = gtk_widget_get_window(w);
         if (gw) {
-            GdkDisplay *disp = gdk_window_get_display(gw);
-            const char *cname = (new_zone == HOVER_BUTTON || new_zone == HOVER_CHEVRON) ? "pointer" : (new_zone == HOVER_LEFT ? "grab" : "default");
-            GdkCursor *cur = gdk_cursor_new_from_name(disp, cname);
+            GdkCursor *cur = (new_zone == HOVER_BUTTON || new_zone == HOVER_CHEVRON)
+                ? g_pill.cur_pointer
+                : (new_zone == HOVER_LEFT ? g_pill.cur_grab : g_pill.cur_default);
             gdk_window_set_cursor(gw, cur);
-            if (cur) g_object_unref(cur);
         }
-        gtk_widget_queue_draw(g_pill.canvas);
+        if (g_pill.visible) {
+            gtk_widget_queue_draw(g_pill.canvas);
+        }
     }
 
     if (g_pill.button_down && !g_pill.dragging) {
@@ -834,6 +874,14 @@ int32_t bv_pill_open(void) {
     g_pill.canvas = canvas;
     g_pill.opened = 1;
     g_pill.alive = 1;
+    g_pill.visible = 1;
+    g_pill.dirty = 1;
+    g_pill.last_tick_us = g_get_monotonic_time();
+    if (disp != NULL) {
+        g_pill.cur_pointer = gdk_cursor_new_from_name(disp, "pointer");
+        g_pill.cur_grab = gdk_cursor_new_from_name(disp, "grab");
+        g_pill.cur_default = gdk_cursor_new_from_name(disp, "default");
+    }
     strncpy(g_pill.model_label, "moonshine-tiny", sizeof(g_pill.model_label) - 1);
 
     gtk_widget_show_all(win);
@@ -888,6 +936,9 @@ void bv_pill_set_state(
     const char *cursor_cstr,
     const char *preview_cstr
 ) {
+    if (g_pill.phase != phase_code || g_pill.dictation_style != dictation_style_code || g_pill.cursor_ready != (cursor_ready ? 1 : 0)) {
+        g_pill.dirty = 1;
+    }
     g_pill.phase = phase_code;
     g_pill.offline = offline;
     g_pill.cursor_ready = cursor_ready ? 1 : 0;
@@ -897,11 +948,11 @@ void bv_pill_set_state(
     g_pill.wpm = wpm;
 
     for (int i = 0; i < NUM_BARS; i++) {
-        if (bars_ptr != NULL && i < bars_len) {
-            g_pill.target_bars[i] = (double)bars_ptr[i];
-        } else {
-            g_pill.target_bars[i] = 0.0;
+        double nv = (bars_ptr != NULL && i < bars_len) ? (double)bars_ptr[i] : 0.0;
+        if (fabs(nv - g_pill.target_bars[i]) > 0.1) {
+            g_pill.dirty = 1;
         }
+        g_pill.target_bars[i] = nv;
     }
     if (model_cstr != NULL) {
         strncpy(g_pill.model_label, model_cstr, sizeof(g_pill.model_label) - 1);
@@ -930,7 +981,11 @@ void bv_pill_set_models(const char *models_newline_cstr) {
 
 void bv_pill_set_visible(int32_t visible) {
     if (!g_pill.opened || g_pill.window == NULL) return;
-    if (visible) {
+    int vis = visible ? 1 : 0;
+    if (g_pill.visible == vis) return;
+    g_pill.visible = vis;
+    if (vis) {
+        g_pill.dirty = 1;
         gtk_widget_show_all(g_pill.window);
         if (g_pill.always_on_top) {
             gtk_window_set_keep_above(GTK_WINDOW(g_pill.window), TRUE);
@@ -945,29 +1000,48 @@ int32_t bv_pill_step(void) {
         return 1;
     }
 
-    g_pill.anim_t += 0.11;
-    // Fast-attack / smooth-release VU meter ballistics synced directly to live voice levels (0..100).
-    for (int i = 0; i < NUM_BARS; i++) {
-        double diff = g_pill.target_bars[i] - g_pill.smooth_bars[i];
-        double k = (diff > 0.0) ? 0.72 : 0.30;
-        g_pill.smooth_bars[i] += diff * k;
-        if (g_pill.smooth_bars[i] < 0.4) {
-            g_pill.smooth_bars[i] = 0.0;
+    int64_t now_us = g_get_monotonic_time();
+    double dt_s = (g_pill.last_tick_us > 0) ? ((double)(now_us - g_pill.last_tick_us) / 1000000.0) : 0.016;
+    if (dt_s < 0.001) dt_s = 0.001;
+    if (dt_s > 0.15) dt_s = 0.15;
+    g_pill.last_tick_us = now_us;
+
+    // Only animate & redraw when visible and either active/transitioning or explicitly dirtied (0% GPU/CPU when idle or hidden!).
+    int needs_draw = g_pill.dirty;
+    if (g_pill.visible) {
+        if (g_pill.phase == BV_PHASE_LISTENING || g_pill.phase == BV_PHASE_TRANSCRIBING) {
+            g_pill.anim_t += dt_s * 6.8;
+            needs_draw = 1;
+        }
+        // Frame-rate-independent exponential VU meter ballistics.
+        double k_att = 1.0 - exp(-dt_s / 0.012);
+        double k_rel = 1.0 - exp(-dt_s / 0.045);
+        for (int i = 0; i < NUM_BARS; i++) {
+            double diff = g_pill.target_bars[i] - g_pill.smooth_bars[i];
+            if (fabs(diff) > 0.05 || g_pill.smooth_bars[i] > 0.0) {
+                double k = (diff > 0.0) ? k_att : k_rel;
+                g_pill.smooth_bars[i] += diff * k;
+                if (g_pill.smooth_bars[i] < 0.4 && g_pill.target_bars[i] < 0.4) {
+                    g_pill.smooth_bars[i] = 0.0;
+                }
+                needs_draw = 1;
+            }
+        }
+        if (needs_draw && g_pill.canvas != NULL) {
+            gtk_widget_queue_draw(g_pill.canvas);
         }
     }
-    if (g_pill.canvas != NULL) {
-        gtk_widget_queue_draw(g_pill.canvas);
-    }
+    g_pill.dirty = 0;
 
     while (gtk_events_pending()) {
         gtk_main_iteration_do(FALSE);
     }
 
-    return g_pill.pending_cmd[0] != '\0' ? 1 : 0;
+    return g_pill.cmd_count > 0 ? 1 : 0;
 }
 
 int32_t bv_pill_take_command(uint8_t *buf, size_t len) {
-    if (!g_pill.alive && g_pill.pending_cmd[0] == '\0') {
+    if (!g_pill.alive && g_pill.cmd_count == 0) {
         const char *q = "quit";
         size_t n = strlen(q);
         if (buf && len >= n) {
@@ -976,25 +1050,36 @@ int32_t bv_pill_take_command(uint8_t *buf, size_t len) {
         }
         return 0;
     }
-    if (buf == NULL || len == 0 || g_pill.pending_cmd[0] == '\0') {
+    if (buf == NULL || len == 0 || g_pill.cmd_count == 0) {
         return 0;
     }
-    size_t n = strlen(g_pill.pending_cmd);
+    const char *src = g_pill.cmd_ring[g_pill.cmd_head];
+    size_t n = strlen(src);
     if (n > len) n = len;
-    memcpy(buf, g_pill.pending_cmd, n);
-    g_pill.pending_cmd[0] = '\0';
+    memcpy(buf, src, n);
+    g_pill.cmd_head = (g_pill.cmd_head + 1) % CMD_RING_CAP;
+    g_pill.cmd_count--;
     return (int32_t)n;
 }
 
 void bv_pill_close(void) {
+    if (g_pill.active_menu != NULL && GTK_IS_WIDGET(g_pill.active_menu)) {
+        gtk_widget_destroy(g_pill.active_menu);
+        g_pill.active_menu = NULL;
+    }
     if (g_pill.opened && g_pill.window != NULL) {
         gtk_widget_destroy(g_pill.window);
         while (gtk_events_pending()) {
             gtk_main_iteration_do(FALSE);
         }
     }
+    if (g_pill.cur_pointer) { g_object_unref(g_pill.cur_pointer); g_pill.cur_pointer = NULL; }
+    if (g_pill.cur_grab) { g_object_unref(g_pill.cur_grab); g_pill.cur_grab = NULL; }
+    if (g_pill.cur_default) { g_object_unref(g_pill.cur_default); g_pill.cur_default = NULL; }
+    if (g_pill.css_provider) { g_object_unref(g_pill.css_provider); g_pill.css_provider = NULL; }
     g_pill.window = NULL;
     g_pill.canvas = NULL;
     g_pill.opened = 0;
     g_pill.alive = 0;
+    g_pill.visible = 0;
 }

@@ -1,6 +1,7 @@
 // Minimal Linux `/dev/uinput` ioctl shim for pure-Blood virtual keyboard synthesis.
 // All keycode mapping, Shift/Ctrl chords, and 24-byte `input_event` packet encoding live in pure Blood (`pkg/voice_os/uinput.blood`).
 
+#include <errno.h>
 #include <fcntl.h>
 #include <linux/uinput.h>
 #include <stdint.h>
@@ -15,7 +16,8 @@ int32_t bv_uinput_open(void) {
     if (g_uinput_fd >= 0) {
         return 0;
     }
-    int fd = open("/dev/uinput", O_WRONLY | O_NONBLOCK);
+    // Open blocking (not O_NONBLOCK) so EAGAIN never aborts mid-keystroke leaving Shift/Ctrl stuck!
+    int fd = open("/dev/uinput", O_WRONLY);
     if (fd < 0) {
         return -1;
     }
@@ -46,19 +48,41 @@ int32_t bv_uinput_open(void) {
     return 0;
 }
 
+static int write_exact_ev(int fd, const struct input_event *ev) {
+    const uint8_t *p = (const uint8_t *)ev;
+    size_t rem = sizeof(*ev);
+    while (rem > 0) {
+        ssize_t n = write(fd, p, rem);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) return -1;
+        p += (size_t)n;
+        rem -= (size_t)n;
+    }
+    return 0;
+}
+
 int32_t bv_uinput_write_events(const uint8_t *bytes, size_t len) {
     if (g_uinput_fd < 0 || bytes == NULL || len == 0 || (len % 24) != 0) {
         return -1;
     }
-    // Emit one 24-byte `input_event` at a time with a brief pause after each EV_SYN/SYN_REPORT
-    // so Wayland compositors and terminals never drop or reorder fast virtual keystrokes.
+    // Deserialize 24-byte canonical Blood packet into native `struct input_event` (works on both 64-bit & 32-bit Linux!).
     for (size_t off = 0; off < len; off += 24) {
-        ssize_t n = write(g_uinput_fd, bytes + off, 24);
-        if (n != 24) {
+        struct input_event ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.type = (uint16_t)bytes[off + 16] | ((uint16_t)bytes[off + 17] << 8);
+        ev.code = (uint16_t)bytes[off + 18] | ((uint16_t)bytes[off + 19] << 8);
+        uint32_t raw_v = (uint32_t)bytes[off + 20]
+            | ((uint32_t)bytes[off + 21] << 8)
+            | ((uint32_t)bytes[off + 22] << 16)
+            | ((uint32_t)bytes[off + 23] << 24);
+        ev.value = (int32_t)raw_v;
+        if (write_exact_ev(g_uinput_fd, &ev) != 0) {
             return -1;
         }
-        uint16_t ev_type = (uint16_t)bytes[off + 16] | ((uint16_t)bytes[off + 17] << 8);
-        if (ev_type == EV_SYN) {
+        if (ev.type == EV_SYN) {
             usleep(1600);
         }
     }

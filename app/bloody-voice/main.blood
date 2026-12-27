@@ -604,6 +604,10 @@ priv fn cmd_hud(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Proc
             std.sys.IoError { .. } => break
         }
         if n == 0u64 {
+            let exited = child.try_wait() catch { std.sys.IoError { .. } => .Some(.Unknown) }
+            if exited is .Some(_) {
+                break
+            }
             continue
         }
         while raw_buf.len() >= frame_bytes {

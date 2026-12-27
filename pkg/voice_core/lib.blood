@@ -36,14 +36,22 @@ pub fn DictationMode.as_str(m: DictationMode) -> str {
 }
 
 pub fn DictationMode.from_str(s: str) -> Option<DictationMode> {
-    let lower = ascii_lower(s.trim())
-    if lower == "dictate" || lower == "default" { return .Some(.Dictate) }
-    if lower == "code" || lower == "dev" || lower == "vibe" { return .Some(.Code) }
-    if lower == "formal" || lower == "email" { return .Some(.Formal) }
-    if lower == "casual" || lower == "chat" { return .Some(.Casual) }
-    if lower == "command" || lower == "edit" { return .Some(.Command) }
-    if lower == "raw" || lower == "verbatim" { return .Some(.Raw) }
-    .None
+    match ascii_lower(s.trim()) {
+        "dictate" => .Some(.Dictate)
+        "default" => .Some(.Dictate)
+        "code" => .Some(.Code)
+        "dev" => .Some(.Code)
+        "vibe" => .Some(.Code)
+        "formal" => .Some(.Formal)
+        "email" => .Some(.Formal)
+        "casual" => .Some(.Casual)
+        "chat" => .Some(.Casual)
+        "command" => .Some(.Command)
+        "edit" => .Some(.Command)
+        "raw" => .Some(.Raw)
+        "verbatim" => .Some(.Raw)
+        _ => .None
+    }
 }
 
 /// Privacy-safe active window and local workspace context (never captures screenshots).
@@ -143,9 +151,12 @@ pub service ContextProbe {
 
 /// Build the deduplicated vocabulary hint slice from dictionary entries.
 pub fn collect_vocab_hints(dict: [DictEntry]) -> Vec<str> {
+    let seen: Set<str> = Set.new()
     let out = Vec.with_capacity<str>(dict.len())
     for entry in dict {
-        out.push(entry.written.clone())
+        if !entry.written.is_empty() && seen.insert(entry.written.clone()) {
+            out.push(entry.written.clone())
+        }
     }
     out
 }
@@ -180,8 +191,12 @@ pub fn run_pipeline(
         }
     }
 
-    // Check exact voice snippet trigger first (zero-latency expansion bypasses LLM).
-    if expand_snippet(trimmed_raw, snippets, date_str, ctx.app_name) is .Some(expanded) {
+    // Check exact voice snippet trigger first (also tolerant of a leading filler like "um today date").
+    let snippet_hit: Option<str> = match expand_snippet(trimmed_raw, snippets, date_str, ctx.app_name) {
+        .Some(exp) => .Some(exp)
+        .None => expand_snippet(strip_fillers_and_stutters(trimmed_raw), snippets, date_str, ctx.app_name)
+    }
+    if snippet_hit is .Some(expanded) {
         let words = count_words(expanded)
         return Transcript {
             raw: trimmed_raw
@@ -194,7 +209,7 @@ pub fn run_pipeline(
         }
     }
 
-    // Raw mode skips AI rewriting and applies only dictionary spelling if desired.
+    // Raw mode skips AI rewriting and returns the verbatim transcript.
     if mode == .Raw {
         let words = count_words(trimmed_raw)
         let raw_copy = trimmed_raw.clone()
@@ -209,12 +224,11 @@ pub fn run_pipeline(
         }
     }
 
-    // Run Tier-0 deterministic pass (dictionary, code @file tagging, filler cleanup) then active cleaner.
-    let pre = apply_dictionary(trimmed_raw, dict)
+    // Run code @file tagging -> active cleaner -> single-pass personal dictionary (prevents double expansion).
     let tagged = if mode == .Code {
-        tag_workspace_files(pre, ctx.workspace_files)
+        tag_workspace_files(trimmed_raw, ctx.workspace_files)
     } else {
-        pre
+        trimmed_raw.clone()
     }
     let cleaned = TextCleaner.clean(tagged, ctx, mode, vocab, custom_hint)?
     let final_text = apply_dictionary(cleaned.trim(), dict)

@@ -84,6 +84,10 @@ pub fn resolve_model_spec(name: str) -> Option<ModelSpec> {
         } else {
             repo.replace("/", "_")
         }
+        // Reject directory-traversal segments (`..`, `.`, slashes) in resolved local subdir names.
+        if leaf.is_empty() || leaf == "." || leaf == ".." || leaf.contains("/") || leaf.contains("\\") {
+            return .None
+        }
         return .Some(ModelSpec {
             id: leaf.clone()
             kind: "custom"
@@ -95,9 +99,22 @@ pub fn resolve_model_spec(name: str) -> Option<ModelSpec> {
     .None
 }
 
-/// Construct the direct Hugging Face resolve URL for a model file.
+/// Construct the direct Hugging Face resolve URL for a model file (supports custom `$HF_ENDPOINT` mirrors).
+pub fn hf_file_url_with_base(base_url: str, repo: str, filename: str) -> str {
+    let base = base_url.trim()
+    let b: [u8] = base
+    let clean = if b.len() > 0u64 && b[b.len() - 1u64] == '/' {
+        let tmp = std.bytes.Bytes.with_capacity(b.len() - 1u64)
+        tmp.push_bytes(b[0..(b.len() - 1u64)])
+        std.bytes.Bytes.into_str(move tmp) ?? base
+    } else {
+        base
+    }
+    "${clean}/${repo}/resolve/main/${filename}"
+}
+
 pub fn hf_file_url(repo: str, filename: str) -> str {
-    "https://huggingface.co/${repo}/resolve/main/${filename}"
+    hf_file_url_with_base("https://huggingface.co", repo, filename)
 }
 
 /// Download a file over audited-TLS `curl -K -` into `<dest>.part` and atomically rename to `<dest>`.
@@ -116,7 +133,8 @@ pub fn download_file_atomic(
     }
     let part_path = "${dest_path}.part"
     let cfg = std.bytes.Bytes.with_capacity(512u64)
-    cfg.push_str("fail\nsilent\nshow-error\nlocation\n")
+    // Enable resumable downloads (`continue-at = -`) and stall detection instead of hard-failing slow links.
+    cfg.push_str("fail\nsilent\nshow-error\nlocation\ncontinue-at = \"-\"\nspeed-limit = 1024\nspeed-time = 60\n")
     cfg.push_str("max-time = ")
     cfg.push_u64(std.num.max(10u64, timeout_secs))
     cfg.push_str("\nurl = \"")
@@ -153,8 +171,7 @@ pub fn download_file_atomic(
         _ => false
     }
     if !ok {
-        let _ = try std.sys.Fs.remove(part_path)
-        fail .NetworkFailed { detail: "download failed for $url: ${output.stderr.trim()}" }
+        fail .NetworkFailed { detail: "download failed for $url (partial file kept for resume): ${output.stderr.trim()}" }
     }
     std.sys.Fs.rename(part_path, dest_path) catch {
         e => fail .NetworkFailed { detail: "failed moving $part_path to $dest_path: $e" }
@@ -168,6 +185,7 @@ pub fn pull_hf_model(
     force: bool,
 ) -> Vec<str> needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { voice_core.VoiceError } {
     let hf_token = std.sys.Env.var("HF_TOKEN")
+    let hf_base = std.sys.Env.var("HF_ENDPOINT") ?? "https://huggingface.co"
     let files: Vec<str> = ["config.json", "tokenizer.json", "model.safetensors"]
     let pulled: Vec<str> = []
     for fname in files {
@@ -175,8 +193,8 @@ pub fn pull_hf_model(
         if !force && (std.sys.Fs.exists(target) ?? false) {
             continue
         }
-        let url = hf_file_url(spec.hf_repo, fname)
-        download_file_atomic(url, target, hf_token, 600u64)?
+        let url = hf_file_url_with_base(hf_base, spec.hf_repo, fname)
+        download_file_atomic(url, target, hf_token, 1800u64)?
         pulled.push(fname.clone())
     }
     pulled

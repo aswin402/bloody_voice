@@ -1,9 +1,10 @@
 namespace bloody_voice
 
-/// Pure-Blood inline ANSI "Flow Bar" HUD state (zero Electron, ~0 KB overhead).
+/// Pure-Blood inline ANSI "Flow Bar" HUD state using an O(1) ring buffer (zero shift loop, ~0 KB overhead).
 pub struct FlowHud {
     priv bars: Vec<u8>
     priv width: u64
+    priv head: u64 = 0u64
 }
 
 pub fn FlowHud.new(width: u64) -> FlowHud {
@@ -14,33 +15,37 @@ pub fn FlowHud.new(width: u64) -> FlowHud {
     }
 }
 
-/// Push a new frame RMS level into the scrolling waveform meter (maps -56 dBFS..-6 dBFS -> 0..7).
+/// Push a new frame RMS level into the scrolling waveform meter in O(1) (maps -56 dBFS..-6 dBFS -> 0..7).
 pub fn FlowHud.push_rms(mut h: FlowHud, rms: f32) {
     let db = voice_dsp.rms_to_dbfs(rms)
     let norm = std.f32.clamp((db + 56.0f32) / 50.0f32, 0.0f32, 1.0f32)
     let level = std.f32.round(norm * 7.0f32).to_u8()
-    for i in 0..(h.width - 1u64) {
-        h.bars[i] = h.bars[i + 1u64]
-    }
-    h.bars[h.width - 1u64] = level
+    h.bars[h.head] = level
+    let next = h.head + 1u64
+    h.head = if next >= h.width { 0u64 } else { next }
 }
 
 priv fn level_glyph(lvl: u8) -> str {
-    if lvl == 0u8 { return "\u{2581}" }
-    if lvl == 1u8 { return "\u{2582}" }
-    if lvl == 2u8 { return "\u{2583}" }
-    if lvl == 3u8 { return "\u{2584}" }
-    if lvl == 4u8 { return "\u{2585}" }
-    if lvl == 5u8 { return "\u{2586}" }
-    if lvl == 6u8 { return "\u{2587}" }
-    "\u{2588}"
+    match lvl {
+        0u8 => "\u{2581}"
+        1u8 => "\u{2582}"
+        2u8 => "\u{2583}"
+        3u8 => "\u{2584}"
+        4u8 => "\u{2585}"
+        5u8 => "\u{2586}"
+        6u8 => "\u{2587}"
+        _ => "\u{2588}"
+    }
 }
 
-/// Render the current scrolling waveform bar as compact Unicode sparkline blocks.
+/// Render the current scrolling waveform bar chronologically as compact Unicode sparkline blocks.
 pub fn FlowHud.waveform_str(h: FlowHud) -> str {
     let out = std.bytes.Bytes.with_capacity(h.width * 3u64)
-    for lvl in h.bars {
-        out.push_str(level_glyph(lvl))
+    for i in h.head..h.width {
+        out.push_str(level_glyph(h.bars[i]))
+    }
+    for i in 0..h.head {
+        out.push_str(level_glyph(h.bars[i]))
     }
     std.bytes.Bytes.into_str(move out) ?? ""
 }

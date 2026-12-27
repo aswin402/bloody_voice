@@ -22,6 +22,27 @@ pub struct MoonshineConfig {
     pub conv3_kernel: u64 = 3u64
     pub conv3_stride: u64 = 2u64
     pub layer_norm_eps: f32 = 0.00001f32
+    pub eos_token_ids: Vec<u32> = [2u32]
+}
+
+/// Exact minimum raw 16 kHz PCM samples required by Moonshine's 3-layer Conv1d stem to emit >= 1 frame.
+/// Default Tiny/Base (`127/64`, `7/3`, `3/2`): `(((3-1)*3 + 7 - 1)*64 + 127) = 895` samples (~56 ms).
+pub fn MoonshineConfig.min_audio_samples(c: MoonshineConfig) -> u64 {
+    let min_len2 = c.conv3_kernel
+    let min_len1 = (min_len2 - 1u64) * c.conv2_stride + c.conv2_kernel
+    (min_len1 - 1u64) * c.conv1_stride + c.conv1_kernel
+}
+
+pub fn MoonshineConfig.is_eos(c: MoonshineConfig, tok: u32) -> bool {
+    if tok == c.eos_token_id {
+        return true
+    }
+    for eid in c.eos_token_ids {
+        if eid == tok {
+            return true
+        }
+    }
+    false
 }
 
 pub fn MoonshineConfig.tiny() -> MoonshineConfig {
@@ -63,12 +84,36 @@ priv fn json_f32_or(root: std.json.Value, key: str, fallback: f32) -> f32 {
     fallback
 }
 
+priv fn json_eos_ids_or(root: std.json.Value, key: str, fallback: u32) -> (u32, Vec<u32>) {
+    if root.get_view(key) is .Some(v) {
+        if v.as_u64() is .Some(n) {
+            let id = n.to_u32()
+            return (id, [id])
+        }
+        if v.is_array() && v.len() > 0u64 {
+            let ids: Vec<u32> = []
+            for i in 0..v.len() {
+                if v.at_view(i) is .Some(item) {
+                    if item.as_u64() is .Some(n) {
+                        ids.push(n.to_u32())
+                    }
+                }
+            }
+            if ids.len() > 0u64 {
+                return (ids[0], ids)
+            }
+        }
+    }
+    (fallback, [fallback])
+}
+
 /// Parse a Hugging Face Moonshine `config.json` into `MoonshineConfig`.
 pub fn MoonshineConfig.from_hf_json(text: str) -> MoonshineConfig fails { voice_tensor.TensorError } {
     let root = std.json.Value.parse(text) catch {
         e => fail .MalformedFormat { detail: "invalid moonshine config.json: $e" }
     }
     let d = MoonshineConfig.tiny()
+    let (eos_first, eos_list) = json_eos_ids_or(root, "eos_token_id", d.eos_token_id)
     MoonshineConfig {
         vocab_size: json_u64_or(root, "vocab_size", d.vocab_size)
         hidden_size: json_u64_or(root, "hidden_size", d.hidden_size)
@@ -81,14 +126,15 @@ pub fn MoonshineConfig.from_hf_json(text: str) -> MoonshineConfig fails { voice_
         partial_rotary_factor: json_f32_or(root, "partial_rotary_factor", d.partial_rotary_factor)
         rope_theta: json_f32_or(root, "rope_theta", d.rope_theta)
         decoder_start_token_id: json_u64_or(root, "decoder_start_token_id", d.decoder_start_token_id.to_u64()).to_u32()
-        eos_token_id: json_u64_or(root, "eos_token_id", d.eos_token_id.to_u64()).to_u32()
+        eos_token_id: eos_first
         conv1_kernel: json_u64_or(root, "conv1_kernel", d.conv1_kernel)
         conv1_stride: json_u64_or(root, "conv1_stride", d.conv1_stride)
         conv2_kernel: json_u64_or(root, "conv2_kernel", d.conv2_kernel)
         conv2_stride: json_u64_or(root, "conv2_stride", d.conv2_stride)
         conv3_kernel: json_u64_or(root, "conv3_kernel", d.conv3_kernel)
         conv3_stride: json_u64_or(root, "conv3_stride", d.conv3_stride)
-        layer_norm_eps: d.layer_norm_eps
+        layer_norm_eps: json_f32_or(root, "layer_norm_eps", d.layer_norm_eps)
+        eos_token_ids: eos_list
     }
 }
 
@@ -110,9 +156,8 @@ priv struct MoonshineEncoderBlock {
 priv struct MoonshineDecoderBlock {
     input_ln_w: Vec<f32>
     input_ln_b: Vec<f32>
-    self_q: voice_tensor.WeightMatrix
-    self_k: voice_tensor.WeightMatrix
-    self_v: voice_tensor.WeightMatrix
+    /// Fused `[3 * dim, dim]` self-attention Q/K/V projection (1 matvec + 1 barrier instead of 3!).
+    self_qkv: voice_tensor.WeightMatrix
     self_o: voice_tensor.WeightMatrix
     post_ln_w: Vec<f32>
     post_ln_b: Vec<f32>
@@ -136,10 +181,12 @@ pub struct MoonshineModel {
     priv conv1_b: Vec<f32>
     priv groupnorm_w: Vec<f32>
     priv groupnorm_b: Vec<f32>
-    priv conv2_w: Vec<f32>
+    /// Pre-transposed `[conv2_out_ch, conv2_kernel * dim]` F16/F32 weights for zero-Im2Col Conv1d!
+    priv conv2_km: voice_tensor.WeightMatrix
     priv conv2_b: Vec<f32>
     priv conv2_out_ch: u64
-    priv conv3_w: Vec<f32>
+    /// Pre-transposed `[dim, conv3_kernel * conv2_out_ch]` F16/F32 weights for zero-Im2Col Conv1d!
+    priv conv3_km: voice_tensor.WeightMatrix
     priv conv3_b: Vec<f32>
     priv enc_layers: Vec<MoonshineEncoderBlock>
     priv enc_final_ln_w: Vec<f32>
@@ -197,9 +244,22 @@ pub fn MoonshineModel.load_dir(dir_path: str, quantize_q8: bool) -> MoonshineMod
     let groupnorm_b = st.get_vec_f32("model.encoder.groupnorm.bias")?
     let conv2_t = st.get_tensor_f32("model.encoder.conv2.weight")?
     let conv2_out_ch = if conv2_t.shape.len() > 0u64 { conv2_t.shape[0] } else { config.hidden_size * 2u64 }
-    let conv2_w = move conv2_t.data
+    let conv2_km = if quantize_q8 {
+        let b2 = voice_tensor.transpose_conv1d_weight_k_major_f16_par(conv2_t.data, conv2_out_ch, config.hidden_size, config.conv2_kernel)
+        voice_tensor.WeightMatrix.from_f16_bytes(conv2_out_ch, config.conv2_kernel * config.hidden_size, move b2)?
+    } else {
+        let conv2_km_f32 = voice_tensor.transpose_conv1d_weight_k_major(conv2_t.data, conv2_out_ch, config.hidden_size, config.conv2_kernel)
+        voice_tensor.WeightMatrix.from_f32(conv2_out_ch, config.conv2_kernel * config.hidden_size, move conv2_km_f32)?
+    }
     let conv2_b = opt_vec_stream(st, "model.encoder.conv2.bias")?
-    let conv3_w = st.get_vec_f32("model.encoder.conv3.weight")?
+    let conv3_raw = st.get_vec_f32("model.encoder.conv3.weight")?
+    let conv3_km = if quantize_q8 {
+        let b3 = voice_tensor.transpose_conv1d_weight_k_major_f16_par(conv3_raw, config.hidden_size, conv2_out_ch, config.conv3_kernel)
+        voice_tensor.WeightMatrix.from_f16_bytes(config.hidden_size, config.conv3_kernel * conv2_out_ch, move b3)?
+    } else {
+        let conv3_km_f32 = voice_tensor.transpose_conv1d_weight_k_major(conv3_raw, config.hidden_size, conv2_out_ch, config.conv3_kernel)
+        voice_tensor.WeightMatrix.from_f32(config.hidden_size, config.conv3_kernel * conv2_out_ch, move conv3_km_f32)?
+    }
     let conv3_b = opt_vec_stream(st, "model.encoder.conv3.bias")?
 
     let enc_layers = Vec.with_capacity<MoonshineEncoderBlock>(config.encoder_num_hidden_layers)
@@ -270,12 +330,14 @@ pub fn MoonshineModel.load_dir(dir_path: str, quantize_q8: bool) -> MoonshineMod
     let dec_layers = Vec.with_capacity<MoonshineDecoderBlock>(config.decoder_num_hidden_layers)
     for i in 0..config.decoder_num_hidden_layers {
         let p = "model.decoder.layers.$i"
+        let sq = load_layer_weight(st, "$p.self_attn.q_proj.weight", quantize_q8)?
+        let sk = load_layer_weight(st, "$p.self_attn.k_proj.weight", quantize_q8)?
+        let sv = load_layer_weight(st, "$p.self_attn.v_proj.weight", quantize_q8)?
+        let self_qkv = voice_tensor.WeightMatrix.concat_rows([move sq, move sk, move sv])?
         dec_layers.push(MoonshineDecoderBlock {
             input_ln_w: st.get_vec_f32("$p.input_layernorm.weight")?
             input_ln_b: opt_vec_stream(st, "$p.input_layernorm.bias")?
-            self_q: load_layer_weight(st, "$p.self_attn.q_proj.weight", quantize_q8)?
-            self_k: load_layer_weight(st, "$p.self_attn.k_proj.weight", quantize_q8)?
-            self_v: load_layer_weight(st, "$p.self_attn.v_proj.weight", quantize_q8)?
+            self_qkv
             self_o: load_layer_weight(st, "$p.self_attn.o_proj.weight", quantize_q8)?
             post_ln_w: st.get_vec_f32("$p.post_attention_layernorm.weight")?
             post_ln_b: opt_vec_stream(st, "$p.post_attention_layernorm.bias")?
@@ -315,10 +377,10 @@ pub fn MoonshineModel.load_dir(dir_path: str, quantize_q8: bool) -> MoonshineMod
         conv1_b
         groupnorm_w
         groupnorm_b
-        conv2_w
+        conv2_km
         conv2_b
         conv2_out_ch
-        conv3_w
+        conv3_km
         conv3_b
         enc_layers
         enc_final_ln_w
@@ -365,26 +427,26 @@ pub fn MoonshineModel.encode_with_window(m: MoonshineModel, audio_16k: [f32], wi
     let head_dim = dim / n_heads
     let rotary_dim = m.config.rotary_dim(head_dim)
 
-    // 1. Raw PCM 3-layer Conv1d stem (multi-core parallelized over output channels).
+    // 1. Zero-Im2Col, Zero-Transpose token-major 3-layer Conv1d stem (4-ch conv1 + 4-token F16C conv2/conv3!).
     let (h1, len1) = if m.conv1_b.len() > 0u64 {
-        voice_tensor.conv1d_par(audio_16k, 1u64, audio_16k.len(), m.conv1_w, .Some(m.conv1_b), dim, m.config.conv1_kernel, m.config.conv1_stride, 0u64)?
+        voice_tensor.conv1d_mono_to_seq_major_par(audio_16k, m.conv1_w, .Some(m.conv1_b), dim, m.config.conv1_kernel, m.config.conv1_stride)?
     } else {
-        voice_tensor.conv1d_par(audio_16k, 1u64, audio_16k.len(), m.conv1_w, .None, dim, m.config.conv1_kernel, m.config.conv1_stride, 0u64)?
+        voice_tensor.conv1d_mono_to_seq_major_par(audio_16k, m.conv1_w, .None, dim, m.config.conv1_kernel, m.config.conv1_stride)?
     }
-    voice_tensor.tanh_in_place(mut h1.view_of_mut())
-    voice_tensor.group_norm_in_place(mut h1.view_of_mut(), dim, len1, 1u64, m.groupnorm_w, m.groupnorm_b, m.config.layer_norm_eps)?
+    voice_tensor.tanh_in_place_par(mut h1.view_of_mut())
+    voice_tensor.group_norm_1_seq_major_in_place_par(mut h1.view_of_mut(), len1, dim, m.groupnorm_w, m.groupnorm_b, m.config.layer_norm_eps)
 
     let (h2, len2) = if m.conv2_b.len() > 0u64 {
-        voice_tensor.conv1d_par(h1, dim, len1, m.conv2_w, .Some(m.conv2_b), m.conv2_out_ch, m.config.conv2_kernel, m.config.conv2_stride, 0u64)?
+        voice_tensor.conv1d_token_major_par(h1, dim, len1, m.conv2_km, .Some(m.conv2_b), m.config.conv2_kernel, m.config.conv2_stride)?
     } else {
-        voice_tensor.conv1d_par(h1, dim, len1, m.conv2_w, .None, m.conv2_out_ch, m.config.conv2_kernel, m.config.conv2_stride, 0u64)?
+        voice_tensor.conv1d_token_major_par(h1, dim, len1, m.conv2_km, .None, m.config.conv2_kernel, m.config.conv2_stride)?
     }
     voice_tensor.gelu_in_place_par(mut h2.view_of_mut())
 
     let (hidden, enc_len) = if m.conv3_b.len() > 0u64 {
-        voice_tensor.conv1d_par_seq_major(h2, m.conv2_out_ch, len2, m.conv3_w, .Some(m.conv3_b), dim, m.config.conv3_kernel, m.config.conv3_stride)?
+        voice_tensor.conv1d_token_major_par(h2, m.conv2_out_ch, len2, m.conv3_km, .Some(m.conv3_b), m.config.conv3_kernel, m.config.conv3_stride)?
     } else {
-        voice_tensor.conv1d_par_seq_major(h2, m.conv2_out_ch, len2, m.conv3_w, .None, dim, m.config.conv3_kernel, m.config.conv3_stride)?
+        voice_tensor.conv1d_token_major_par(h2, m.conv2_out_ch, len2, m.conv3_km, .None, m.config.conv3_kernel, m.config.conv3_stride)?
     }
     voice_tensor.gelu_in_place_par(mut hidden.view_of_mut())
 
@@ -424,17 +486,14 @@ pub fn MoonshineModel.encode_with_window(m: MoonshineModel, audio_16k: [f32], wi
             voice_tensor.bidirectional_attention_par(q_buf, k_buf, v_buf, enc_len, n_heads, head_dim, mut attn_buf.view_of_mut())
         }
         layer.o_proj.matmul_seq_par(attn_buf, enc_len, .None, mut proj_buf.view_of_mut())?
-        for i in 0..hidden.len() {
-            hidden[i] = hidden[i] + proj_buf[i]
-        }
+        let h_len = hidden.len()
+        voice_tensor.axpy_f32_simd(mut hidden.view_of_mut(), 0u64, proj_buf, 0u64, h_len, 1.0f32)
 
         run_ln(hidden, enc_len, dim, layer.post_ln_w, layer.post_ln_b, m.config.layer_norm_eps, mut norm_buf.view_of_mut())
         run_matmul_seq_opt(layer.fc1, norm_buf, enc_len, layer.fc1_bias, mut mlp_mid.view_of_mut())?
         voice_tensor.gelu_in_place_par(mut mlp_mid.view_of_mut())
         run_matmul_seq_opt(layer.fc2, mlp_mid, enc_len, layer.fc2_bias, mut proj_buf.view_of_mut())?
-        for i in 0..hidden.len() {
-            hidden[i] = hidden[i] + proj_buf[i]
-        }
+        voice_tensor.axpy_f32_simd(mut hidden.view_of_mut(), 0u64, proj_buf, 0u64, h_len, 1.0f32)
     }
 
     let final_out = Vec.filled<f32>(enc_len * dim, 0.0f32)
@@ -447,7 +506,7 @@ pub fn MoonshineModel.encode(m: MoonshineModel, audio_16k: [f32]) -> (Vec<f32>, 
     m.encode_with_window(audio_16k, 0u64)?
 }
 
-/// Out-of-line single decoder layer step to keep register pressure low (eliminates 878 stack spills in `decode_greedy`!).
+/// Out-of-line single decoder layer step with fused self-QKV matvec + SIMD residual adds (zero register spills!).
 @inline(never)
 @overflow(wrap)
 priv fn run_decoder_layer_step(
@@ -462,9 +521,7 @@ priv fn run_decoder_layer_step(
     mut self_kv: voice_tensor.KvCache,
     mut x: [f32],
     mut norm: [f32],
-    mut q: [f32],
-    mut k: [f32],
-    mut v: [f32],
+    mut qkv: [f32],
     mut attn: [f32],
     mut proj: [f32],
     mut fc1_out: [f32],
@@ -477,51 +534,38 @@ priv fn run_decoder_layer_step(
     let head_dim = dim / n_heads
     let rotary_dim = config.rotary_dim(head_dim)
 
-    // 1. Causal self-attention with Precomputed Partial Interleaved RoPE + KV Cache.
+    // 1. Causal self-attention with fused `[3*dim, dim]` QKV projection + head-major KV Cache!
     run_ln(x, 1u64, dim, dl.input_ln_w, dl.input_ln_b, config.layer_norm_eps, mut norm)
-    dl.self_q.matvec_par(norm, .None, mut q)?
-    dl.self_k.matvec_par(norm, .None, mut k)?
-    dl.self_v.matvec_par(norm, .None, mut v)?
+    dl.self_qkv.matvec_par(norm, .None, mut qkv)?
     for h in 0..n_heads {
-        let hoff = h * head_dim
+        let q_off = h * head_dim
+        let k_off = dim + q_off
         if step < dec_rope.max_pos {
-            voice_tensor.apply_rope_table_at(mut q, hoff, step, dec_rope, .Interleaved)
-            voice_tensor.apply_rope_table_at(mut k, hoff, step, dec_rope, .Interleaved)
+            voice_tensor.apply_rope_table_at(mut qkv, q_off, step, dec_rope, .Interleaved)
+            voice_tensor.apply_rope_table_at(mut qkv, k_off, step, dec_rope, .Interleaved)
         } else {
-            voice_tensor.apply_rope_at(mut q, hoff, head_dim, step, rotary_dim, config.rope_theta, .Interleaved)
-            voice_tensor.apply_rope_at(mut k, hoff, head_dim, step, rotary_dim, config.rope_theta, .Interleaved)
+            voice_tensor.apply_rope_at(mut qkv, q_off, head_dim, step, rotary_dim, config.rope_theta, .Interleaved)
+            voice_tensor.apply_rope_at(mut qkv, k_off, head_dim, step, rotary_dim, config.rope_theta, .Interleaved)
         }
     }
-    let _ = self_kv.append(li, k, v)?
-    voice_tensor.causal_attention_from_cache(q, self_kv, li, n_heads, mut self_scores, mut attn)
+    let _ = self_kv.append(li, qkv[dim..(dim * 2u64)], qkv[(dim * 2u64)..(dim * 3u64)])?
+    voice_tensor.causal_attention_from_cache(qkv[0..dim], self_kv, li, n_heads, mut self_scores, mut attn)
     dl.self_o.matvec_par(attn, .None, mut proj)?
-    for d in 0..dim {
-        x[d] = x[d] + proj[d]
-    }
+    voice_tensor.axpy_f32_simd(mut x, 0u64, proj, 0u64, dim, 1.0f32)
 
     // 2. Cross-attention against head-contiguous precomputed encoder K/V.
     run_ln(x, 1u64, dim, dl.post_ln_w, dl.post_ln_b, config.layer_norm_eps, mut norm)
-    dl.cross_q.matvec_par(norm, .None, mut q)?
-    voice_tensor.cross_attention_step_head_major(q, cross_k, cross_v, enc_len, n_heads, head_dim, mut cross_scores, mut attn)
+    dl.cross_q.matvec_par(norm, .None, mut qkv[0..dim])?
+    voice_tensor.cross_attention_step_head_major(qkv[0..dim], cross_k, cross_v, enc_len, n_heads, head_dim, mut cross_scores, mut attn)
     dl.cross_o.matvec_par(attn, .None, mut proj)?
-    for d in 0..dim {
-        x[d] = x[d] + proj[d]
-    }
+    voice_tensor.axpy_f32_simd(mut x, 0u64, proj, 0u64, dim, 1.0f32)
 
-    // 3. SwiGLU MLP: fc1 -> chunk(2) into (val, gate) -> silu(gate) * val -> fc2.
+    // 3. SwiGLU MLP: fc1 -> chunk(2) into (val, gate) -> silu(gate) * val -> fc2 (8-wide AVX2 SIMD!).
     run_ln(x, 1u64, dim, dl.final_ln_w, dl.final_ln_b, config.layer_norm_eps, mut norm)
     run_matvec_opt(dl.fc1, norm, dl.fc1_bias, mut fc1_out)?
-    let mid = config.intermediate_size
-    for j in 0..mid {
-        let val = fc1_out[j]
-        let gate = fc1_out[mid + j]
-        let sig = gate / (1.0f32 + std.f32.exp(-gate))
-        gated[j] = val * sig
-    }
+    voice_tensor.swiglu_split_into(fc1_out, config.intermediate_size, mut gated)
     run_matvec_opt(dl.fc2, gated, dl.fc2_bias, mut proj)?
-    for d in 0..dim {
-        x[d] = x[d] + proj[d]
-    }
+    voice_tensor.axpy_f32_simd(mut x, 0u64, proj, 0u64, dim, 1.0f32)
 }
 
 /// Run Moonshine's autoregressive decoder with precomputed cross-attention K/V and self-attention KV Cache.
@@ -547,9 +591,7 @@ pub fn MoonshineModel.decode_greedy(m: MoonshineModel, enc_out: [f32], enc_len: 
     let self_kv = voice_tensor.KvCache.new(m.dec_layers.len(), cap_tokens, n_heads, head_dim)
     let x = Vec.filled<f32>(dim, 0.0f32)
     let norm = Vec.filled<f32>(dim, 0.0f32)
-    let q = Vec.filled<f32>(dim, 0.0f32)
-    let k = Vec.filled<f32>(dim, 0.0f32)
-    let v = Vec.filled<f32>(dim, 0.0f32)
+    let qkv = Vec.filled<f32>(dim * 3u64, 0.0f32)
     let attn = Vec.filled<f32>(dim, 0.0f32)
     let proj = Vec.filled<f32>(dim, 0.0f32)
     let fc1_dim = m.config.intermediate_size * 2u64
@@ -558,6 +600,7 @@ pub fn MoonshineModel.decode_greedy(m: MoonshineModel, enc_out: [f32], enc_len: 
     let self_scores = Vec.filled<f32>(cap_tokens, 0.0f32)
     let cross_scores = Vec.filled<f32>(enc_len, 0.0f32)
     let logits = Vec.filled<f32>(m.config.vocab_size, 0.0f32)
+    let q8_act = voice_tensor.Q8Activation.new(dim)
 
     let generated: Vec<u32> = []
     let cur_tok = m.config.decoder_start_token_id
@@ -598,9 +641,7 @@ pub fn MoonshineModel.decode_greedy(m: MoonshineModel, enc_out: [f32], enc_len: 
                 mut self_kv,
                 mut x.view_of_mut(),
                 mut norm.view_of_mut(),
-                mut q.view_of_mut(),
-                mut k.view_of_mut(),
-                mut v.view_of_mut(),
+                mut qkv.view_of_mut(),
                 mut attn.view_of_mut(),
                 mut proj.view_of_mut(),
                 mut fc1_out.view_of_mut(),
@@ -611,9 +652,10 @@ pub fn MoonshineModel.decode_greedy(m: MoonshineModel, enc_out: [f32], enc_len: 
         }
 
         run_ln(x, 1u64, dim, m.dec_final_ln_w, m.dec_final_ln_b, m.config.layer_norm_eps, mut norm.view_of_mut())
-        m.proj_out.matvec_par(norm, .None, mut logits.view_of_mut())?
+        q8_act.quantize(norm)
+        m.proj_out.matvec_prequant_par(norm, q8_act, .None, mut logits.view_of_mut())?
         let next_tok = voice_tensor.argmax(logits)
-        if next_tok == m.config.eos_token_id {
+        if m.config.is_eos(next_tok) || m.tokenizer.is_eos(next_tok) {
             break
         }
         generated.push(next_tok)
@@ -672,12 +714,12 @@ pub fn detect_ngram_loop(ids: [u32]) -> u64 {
 
 /// Transcribe 16 kHz mono PCM audio offline in 100% pure Blood using multi-core Moonshine.
 pub fn MoonshineModel.transcribe(m: MoonshineModel, audio_16k: [f32]) -> str needs { std.tasks.Tasks } fails { voice_tensor.TensorError } {
-    if audio_16k.len() < m.config.conv1_kernel {
+    if audio_16k.len() < m.config.min_audio_samples() {
         return ""
     }
     let (enc_out, enc_len) = m.encode(audio_16k)?
     let secs = std.num.max(1u64, (audio_16k.len() + 15999u64) / 16000u64)
-    let max_toks = std.num.min(m.config.max_position_embeddings, secs * 6u64 + 8u64)
+    let max_toks = std.num.min(m.config.max_position_embeddings, secs * 10u64 + 12u64)
     let ids = m.decode_greedy(enc_out, enc_len, max_toks)?
     m.tokenizer.decode(ids, true).trim()
 }

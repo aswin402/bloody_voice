@@ -63,86 +63,57 @@ pub struct KeyStroke {
     pub shift: bool
 }
 
-/// Map a printable ASCII byte (plus `\n` and `\t`) to a Linux evdev keycode + Shift modifier.
+/// Bitflag OR'd into `ASCII_EVDEV_LUT` entries when Left Shift must be held.
+priv const SHIFT_BIT: u16 = 0x100u16
+
+/// O(1) 128-entry US-QWERTY ASCII -> `(evdev_code | shift_bit)` table (replaces 95-line `if` ladder!).
+/// Value `0` means unmapped control/non-printable byte.
+priv const ASCII_EVDEV_LUT: [u16; 128] = [
+    // 0..15: NUL..SI (\t=9 -> TAB, \n=10 -> ENTER, \r=13 -> ENTER)
+    0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16,
+    0u16, 15u16, 28u16, 0u16, 0u16, 28u16, 0u16, 0u16,
+    // 16..31: DLE..US
+    0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16,
+    0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16,
+    // 32..47: ' ' ! " # $ % & ' ( ) * + , - . /
+    57u16, 2u16 | 0x100u16, 40u16 | 0x100u16, 4u16 | 0x100u16,
+    5u16 | 0x100u16, 6u16 | 0x100u16, 8u16 | 0x100u16, 40u16,
+    10u16 | 0x100u16, 11u16 | 0x100u16, 9u16 | 0x100u16, 13u16 | 0x100u16,
+    51u16, 12u16, 52u16, 53u16,
+    // 48..63: 0..9 : ; < = > ?
+    11u16, 2u16, 3u16, 4u16, 5u16, 6u16, 7u16, 8u16,
+    9u16, 10u16, 39u16 | 0x100u16, 39u16, 51u16 | 0x100u16, 13u16, 52u16 | 0x100u16, 53u16 | 0x100u16,
+    // 64..79: @ A..O
+    3u16 | 0x100u16, 30u16 | 0x100u16, 48u16 | 0x100u16, 46u16 | 0x100u16,
+    32u16 | 0x100u16, 18u16 | 0x100u16, 33u16 | 0x100u16, 34u16 | 0x100u16,
+    35u16 | 0x100u16, 23u16 | 0x100u16, 36u16 | 0x100u16, 37u16 | 0x100u16,
+    38u16 | 0x100u16, 50u16 | 0x100u16, 49u16 | 0x100u16, 24u16 | 0x100u16,
+    // 80..95: P..Z [ \ ] ^ _
+    25u16 | 0x100u16, 16u16 | 0x100u16, 19u16 | 0x100u16, 31u16 | 0x100u16,
+    20u16 | 0x100u16, 22u16 | 0x100u16, 47u16 | 0x100u16, 17u16 | 0x100u16,
+    45u16 | 0x100u16, 21u16 | 0x100u16, 44u16 | 0x100u16, 26u16,
+    43u16, 27u16, 7u16 | 0x100u16, 12u16 | 0x100u16,
+    // 96..111: ` a..o
+    41u16, 30u16, 48u16, 46u16, 32u16, 18u16, 33u16, 34u16,
+    35u16, 23u16, 36u16, 37u16, 38u16, 50u16, 49u16, 24u16,
+    // 112..127: p..z { | } ~ DEL
+    25u16, 16u16, 19u16, 31u16, 20u16, 22u16, 47u16, 17u16,
+    45u16, 21u16, 44u16, 26u16 | 0x100u16, 43u16 | 0x100u16, 27u16 | 0x100u16, 41u16 | 0x100u16, 0u16
+]
+
+/// O(1) lookup mapping a printable ASCII byte (plus `\n`, `\r`, `\t`) to a Linux evdev keycode + Shift modifier.
 pub fn ascii_to_evdev(ch: u8) -> Option<KeyStroke> {
-    if ch == ' ' { return .Some(KeyStroke { code: KEY_SPACE, shift: false }) }
-    if ch == '\n' || ch == '\r' { return .Some(KeyStroke { code: KEY_ENTER, shift: false }) }
-    if ch == '\t' { return .Some(KeyStroke { code: KEY_TAB, shift: false }) }
-
-    let shift = ch >= 'A' && ch <= 'Z'
-    let low = if shift { ch + 32u8 } else { ch }
-    if low == 'a' { return .Some(KeyStroke { code: KEY_A, shift }) }
-    if low == 'b' { return .Some(KeyStroke { code: KEY_B, shift }) }
-    if low == 'c' { return .Some(KeyStroke { code: KEY_C, shift }) }
-    if low == 'd' { return .Some(KeyStroke { code: KEY_D, shift }) }
-    if low == 'e' { return .Some(KeyStroke { code: KEY_E, shift }) }
-    if low == 'f' { return .Some(KeyStroke { code: KEY_F, shift }) }
-    if low == 'g' { return .Some(KeyStroke { code: KEY_G, shift }) }
-    if low == 'h' { return .Some(KeyStroke { code: KEY_H, shift }) }
-    if low == 'i' { return .Some(KeyStroke { code: KEY_I, shift }) }
-    if low == 'j' { return .Some(KeyStroke { code: KEY_J, shift }) }
-    if low == 'k' { return .Some(KeyStroke { code: KEY_K, shift }) }
-    if low == 'l' { return .Some(KeyStroke { code: KEY_L, shift }) }
-    if low == 'm' { return .Some(KeyStroke { code: KEY_M, shift }) }
-    if low == 'n' { return .Some(KeyStroke { code: KEY_N, shift }) }
-    if low == 'o' { return .Some(KeyStroke { code: KEY_O, shift }) }
-    if low == 'p' { return .Some(KeyStroke { code: KEY_P, shift }) }
-    if low == 'q' { return .Some(KeyStroke { code: KEY_Q, shift }) }
-    if low == 'r' { return .Some(KeyStroke { code: KEY_R, shift }) }
-    if low == 's' { return .Some(KeyStroke { code: KEY_S, shift }) }
-    if low == 't' { return .Some(KeyStroke { code: KEY_T, shift }) }
-    if low == 'u' { return .Some(KeyStroke { code: KEY_U, shift }) }
-    if low == 'v' { return .Some(KeyStroke { code: KEY_V, shift }) }
-    if low == 'w' { return .Some(KeyStroke { code: KEY_W, shift }) }
-    if low == 'x' { return .Some(KeyStroke { code: KEY_X, shift }) }
-    if low == 'y' { return .Some(KeyStroke { code: KEY_Y, shift }) }
-    if low == 'z' { return .Some(KeyStroke { code: KEY_Z, shift }) }
-
-    if ch == '1' { return .Some(KeyStroke { code: KEY_1, shift: false }) }
-    if ch == '2' { return .Some(KeyStroke { code: KEY_2, shift: false }) }
-    if ch == '3' { return .Some(KeyStroke { code: KEY_3, shift: false }) }
-    if ch == '4' { return .Some(KeyStroke { code: KEY_4, shift: false }) }
-    if ch == '5' { return .Some(KeyStroke { code: KEY_5, shift: false }) }
-    if ch == '6' { return .Some(KeyStroke { code: KEY_6, shift: false }) }
-    if ch == '7' { return .Some(KeyStroke { code: KEY_7, shift: false }) }
-    if ch == '8' { return .Some(KeyStroke { code: KEY_8, shift: false }) }
-    if ch == '9' { return .Some(KeyStroke { code: KEY_9, shift: false }) }
-    if ch == '0' { return .Some(KeyStroke { code: KEY_0, shift: false }) }
-
-    if ch == '!' { return .Some(KeyStroke { code: KEY_1, shift: true }) }
-    if ch == '@' { return .Some(KeyStroke { code: KEY_2, shift: true }) }
-    if ch == '#' { return .Some(KeyStroke { code: KEY_3, shift: true }) }
-    if ch == '$' { return .Some(KeyStroke { code: KEY_4, shift: true }) }
-    if ch == '%' { return .Some(KeyStroke { code: KEY_5, shift: true }) }
-    if ch == '^' { return .Some(KeyStroke { code: KEY_6, shift: true }) }
-    if ch == '&' { return .Some(KeyStroke { code: KEY_7, shift: true }) }
-    if ch == '*' { return .Some(KeyStroke { code: KEY_8, shift: true }) }
-    if ch == '(' { return .Some(KeyStroke { code: KEY_9, shift: true }) }
-    if ch == ')' { return .Some(KeyStroke { code: KEY_0, shift: true }) }
-
-    if ch == '-' { return .Some(KeyStroke { code: KEY_MINUS, shift: false }) }
-    if ch == '_' { return .Some(KeyStroke { code: KEY_MINUS, shift: true }) }
-    if ch == '=' { return .Some(KeyStroke { code: KEY_EQUAL, shift: false }) }
-    if ch == '+' { return .Some(KeyStroke { code: KEY_EQUAL, shift: true }) }
-    if ch == '[' { return .Some(KeyStroke { code: KEY_LEFTBRACE, shift: false }) }
-    if ch == '{' { return .Some(KeyStroke { code: KEY_LEFTBRACE, shift: true }) }
-    if ch == ']' { return .Some(KeyStroke { code: KEY_RIGHTBRACE, shift: false }) }
-    if ch == '}' { return .Some(KeyStroke { code: KEY_RIGHTBRACE, shift: true }) }
-    if ch == ';' { return .Some(KeyStroke { code: KEY_SEMICOLON, shift: false }) }
-    if ch == ':' { return .Some(KeyStroke { code: KEY_SEMICOLON, shift: true }) }
-    if ch == '\'' { return .Some(KeyStroke { code: KEY_APOSTROPHE, shift: false }) }
-    if ch == '"' { return .Some(KeyStroke { code: KEY_APOSTROPHE, shift: true }) }
-    if ch == '`' { return .Some(KeyStroke { code: KEY_GRAVE, shift: false }) }
-    if ch == '~' { return .Some(KeyStroke { code: KEY_GRAVE, shift: true }) }
-    if ch == '\\' { return .Some(KeyStroke { code: KEY_BACKSLASH, shift: false }) }
-    if ch == '|' { return .Some(KeyStroke { code: KEY_BACKSLASH, shift: true }) }
-    if ch == ',' { return .Some(KeyStroke { code: KEY_COMMA, shift: false }) }
-    if ch == '<' { return .Some(KeyStroke { code: KEY_COMMA, shift: true }) }
-    if ch == '.' { return .Some(KeyStroke { code: KEY_DOT, shift: false }) }
-    if ch == '>' { return .Some(KeyStroke { code: KEY_DOT, shift: true }) }
-    if ch == '/' { return .Some(KeyStroke { code: KEY_SLASH, shift: false }) }
-    if ch == '?' { return .Some(KeyStroke { code: KEY_SLASH, shift: true }) }
-    .None
+    if ch >= 128u8 {
+        return .None
+    }
+    let packed = ASCII_EVDEV_LUT[ch.to_u64()]
+    if packed == 0u16 {
+        return .None
+    }
+    .Some(KeyStroke {
+        code: packed & 0xFFu16
+        shift: (packed & SHIFT_BIT) != 0u16
+    })
 }
 
 /// True when every byte in `text` maps cleanly to a US-QWERTY evdev keystroke (no non-ASCII/emoji).
@@ -156,15 +127,16 @@ pub fn is_pure_evdev_ascii(text: str) -> bool {
     true
 }
 
+/// Append one 24-byte Linux `struct input_event` directly into `out` (zero intermediate Vec allocations!).
 priv fn push_input_ev(mut out: std.bytes.Bytes, ev_type: u16, code: u16, value: i32) {
-    let ev = InputEvent { sec: 0i64, usec: 0i64, ev_type, code, value }
-    let encoded = encode_input_event_64(ev)
-    out.push_bytes(encoded)
+    out.push_u64_le(0u64)
+    out.push_u64_le(0u64)
+    out.push_u16_le(ev_type)
+    out.push_u16_le(code)
+    out.push_u32_le(value.to_u32())
 }
 
-/// Encode a single keystroke (with optional Shift) + `SYN_REPORT` frames into raw 24-byte Linux `input_event` bytes.
-pub fn encode_keystroke_events(ks: KeyStroke) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(INPUT_EVENT_SIZE_64 * 8u64)
+priv fn push_keystroke(mut out: std.bytes.Bytes, ks: KeyStroke) {
     if ks.shift {
         push_input_ev(mut out, EV_KEY, KEY_LEFTSHIFT, KEY_VALUE_DOWN)
         push_input_ev(mut out, EV_SYN, SYN_REPORT, 0i32)
@@ -177,7 +149,24 @@ pub fn encode_keystroke_events(ks: KeyStroke) -> Vec<u8> {
         push_input_ev(mut out, EV_KEY, KEY_LEFTSHIFT, KEY_VALUE_UP)
         push_input_ev(mut out, EV_SYN, SYN_REPORT, 0i32)
     }
+}
+
+/// Encode a single keystroke (with optional Shift) + `SYN_REPORT` frames into raw 24-byte Linux `input_event` bytes.
+pub fn encode_keystroke_events(ks: KeyStroke) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(INPUT_EVENT_SIZE_64 * 8u64)
+    push_keystroke(mut out, ks)
     std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encode an entire ASCII string into a single contiguous buffer of 24-byte Linux `input_event` frames (1 alloc total!).
+pub fn encode_text_events(text: str) -> Option<Vec<u8>> {
+    let b: [u8] = text
+    let out = std.bytes.Bytes.with_capacity(b.len() * INPUT_EVENT_SIZE_64 * 6u64)
+    for i in 0..b.len() {
+        let .Some(ks) = ascii_to_evdev(b[i]) else { return .None }
+        push_keystroke(mut out, ks)
+    }
+    .Some(std.bytes.Bytes.into_vec(move out))
 }
 
 /// Encode a `Ctrl+V` (or `Ctrl+Shift+V` for terminals) paste chord into raw 24-byte Linux `input_event` bytes.
@@ -202,13 +191,22 @@ pub fn encode_paste_chord_events(is_terminal: bool) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move out)
 }
 
-/// Heuristic check for Linux terminal emulators that expect `Ctrl+Shift+V` instead of `Ctrl+V`.
+/// Table-driven check for Linux terminal emulators expecting `Ctrl+Shift+V` instead of `Ctrl+V`.
 pub fn is_terminal_app(app_name: str) -> bool {
     let low = voice_core.ascii_lower(app_name.trim())
     if low.is_empty() {
         return false
     }
-    low.contains("terminal") || low.contains("alacritty") || low.contains("kitty") || low.contains("wezterm") || low.contains("ghostty") || low.contains("konsole") || low.contains("foot") || low.contains("tilix") || low.contains("xterm") || low.contains("ptyxis")
+    let terminals: Vec<str> = [
+        "terminal", "alacritty", "kitty", "wezterm", "ghostty", "konsole",
+        "foot", "tilix", "xterm", "ptyxis", "terminator", "urxvt", "kgx", "yakuake", "rio", "warp"
+    ]
+    for t in terminals {
+        if low.contains(t) {
+            return true
+        }
+    }
+    false
 }
 
 /// Human-readable one-time Linux udev setup guide for zero-popup kernel `/dev/uinput` typing.

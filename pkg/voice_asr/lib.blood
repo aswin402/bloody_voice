@@ -24,14 +24,14 @@ pub fn LocalModelStatus.is_ready(s: LocalModelStatus) -> bool {
 
 /// Classify a Hugging Face `model_type` string into a supported pure-Blood runtime role (`asr`, `slm`, or `unknown`).
 pub fn classify_model_type(model_type: str) -> str {
-    let low = voice_core.ascii_lower(model_type.trim())
-    if low == "moonshine" {
-        return "asr"
+    match voice_core.ascii_lower(model_type.trim()) {
+        "moonshine" => "asr"
+        "qwen2" => "slm"
+        "llama" => "slm"
+        "mistral" => "slm"
+        "smollm" => "slm"
+        _ => "unknown"
     }
-    if low == "qwen2" || low == "qwen3" || low == "llama" || low == "mistral" || low == "smollm" || low == "gemma" || low == "gemma2" || low == "phi3" {
-        return "slm"
-    }
-    "unknown"
 }
 
 /// Inspect `<dir>/config.json` to auto-detect architecture type and runtime role (`asr` vs `slm`).
@@ -105,9 +105,12 @@ pub fn clean_slm_with_model(
     raw: str,
     mode: voice_core.DictationMode,
 ) -> str needs { std.tasks.Tasks } fails { voice_core.VoiceError } {
-    let cache = model.new_cache(512u64)
     let prompt = "Clean this speech transcript (${mode.as_str()} mode). Output only the cleaned text:\n${raw}\nCleaned:\n"
-    let out = model.generate_greedy(prompt, 128u64, mut cache) catch {
+    let est_in_toks = std.num.max(32u64, raw.len() / 3u64 + 48u64)
+    let max_new = std.num.clamp(est_in_toks + 32u64, 64u64, 512u64)
+    let max_seq = std.num.min(model.config.max_position_embeddings, est_in_toks + max_new + 64u64)
+    let cache = model.new_cache(max_seq)
+    let out = model.generate_greedy(prompt, max_new, mut cache) catch {
         e => fail .ParseError { detail: "slm inference failed: $e" }
     }
     if out.trim().is_empty() {

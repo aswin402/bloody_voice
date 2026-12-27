@@ -154,12 +154,141 @@ pub fn dot_f16_f32_4rows_simd(w_bytes: [u8], r0_off: u64, cols: u64, x: [f32]) -
     (s0, s1, s2, s3)
 }
 
-/// 4-token-tiled hardware F16C + AVX2 FMA: loads 1 F16 weight row ONCE and multiplies 4 activation tokens!
+/// 3-row × 4-token register-tiled F16C + AVX2 FMA GEMM microkernel (12 FMAs per 7 loads, exact 16-YMM fit!).
+/// Computes 12 outputs (`rows r..r+3` × `tokens 0..4` spaced by `tok_stride`) directly into `dst`.
 @overflow(wrap)
-pub fn dot_f16_f32_4tokens_simd(w_bytes: [u8], w_off: u64, x: [f32], x0_off: u64, cols: u64) -> (f32, f32, f32, f32) {
-    let x1_off = x0_off + cols
-    let x2_off = x1_off + cols
-    let x3_off = x2_off + cols
+pub fn gemm_f16_3rows_4tokens_strided_simd(
+    w_bytes: [u8],
+    r0_off: u64,
+    row_bytes: u64,
+    x: [f32],
+    x0_off: u64,
+    tok_stride: u64,
+    cols: u64,
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    mut dst: [f32],
+    o0: u64,
+    o1: u64,
+    o2: u64,
+    o3: u64,
+    r: u64,
+) {
+    let r1_off = r0_off + row_bytes
+    let r2_off = r1_off + row_bytes
+    let x1_off = x0_off + tok_stride
+    let x2_off = x1_off + tok_stride
+    let x3_off = x2_off + tok_stride
+
+    let a00 = std.simd.f32x8.splat(0.0f32)
+    let a01 = std.simd.f32x8.splat(0.0f32)
+    let a02 = std.simd.f32x8.splat(0.0f32)
+    let a03 = std.simd.f32x8.splat(0.0f32)
+    let a10 = std.simd.f32x8.splat(0.0f32)
+    let a11 = std.simd.f32x8.splat(0.0f32)
+    let a12 = std.simd.f32x8.splat(0.0f32)
+    let a13 = std.simd.f32x8.splat(0.0f32)
+    let a20 = std.simd.f32x8.splat(0.0f32)
+    let a21 = std.simd.f32x8.splat(0.0f32)
+    let a22 = std.simd.f32x8.splat(0.0f32)
+    let a23 = std.simd.f32x8.splat(0.0f32)
+
+    let i = 0u64
+    while i + 8u64 <= cols {
+        let ib = i * 2u64
+        let w0 = std.simd.f16x8.to_f32(std.simd.f16x8.load(w_bytes, r0_off + ib))
+        let w1 = std.simd.f16x8.to_f32(std.simd.f16x8.load(w_bytes, r1_off + ib))
+        let w2 = std.simd.f16x8.to_f32(std.simd.f16x8.load(w_bytes, r2_off + ib))
+
+        let vx0 = std.simd.f32x8.load_slice(x, x0_off + i)
+        a00 = std.simd.f32x8.fma(w0, vx0, a00)
+        a10 = std.simd.f32x8.fma(w1, vx0, a10)
+        a20 = std.simd.f32x8.fma(w2, vx0, a20)
+
+        let vx1 = std.simd.f32x8.load_slice(x, x1_off + i)
+        a01 = std.simd.f32x8.fma(w0, vx1, a01)
+        a11 = std.simd.f32x8.fma(w1, vx1, a11)
+        a21 = std.simd.f32x8.fma(w2, vx1, a21)
+
+        let vx2 = std.simd.f32x8.load_slice(x, x2_off + i)
+        a02 = std.simd.f32x8.fma(w0, vx2, a02)
+        a12 = std.simd.f32x8.fma(w1, vx2, a12)
+        a22 = std.simd.f32x8.fma(w2, vx2, a22)
+
+        let vx3 = std.simd.f32x8.load_slice(x, x3_off + i)
+        a03 = std.simd.f32x8.fma(w0, vx3, a03)
+        a13 = std.simd.f32x8.fma(w1, vx3, a13)
+        a23 = std.simd.f32x8.fma(w2, vx3, a23)
+
+        i = i + 8u64
+    }
+
+    let s00 = std.simd.f32x8.reduce_add(a00) + b0
+    let s01 = std.simd.f32x8.reduce_add(a01) + b0
+    let s02 = std.simd.f32x8.reduce_add(a02) + b0
+    let s03 = std.simd.f32x8.reduce_add(a03) + b0
+    let s10 = std.simd.f32x8.reduce_add(a10) + b1
+    let s11 = std.simd.f32x8.reduce_add(a11) + b1
+    let s12 = std.simd.f32x8.reduce_add(a12) + b1
+    let s13 = std.simd.f32x8.reduce_add(a13) + b1
+    let s20 = std.simd.f32x8.reduce_add(a20) + b2
+    let s21 = std.simd.f32x8.reduce_add(a21) + b2
+    let s22 = std.simd.f32x8.reduce_add(a22) + b2
+    let s23 = std.simd.f32x8.reduce_add(a23) + b2
+
+    while i < cols {
+        let ib = i * 2u64
+        let wf0 = f16_bits_to_f32(w_bytes[r0_off + ib].to_u16() | (w_bytes[r0_off + ib + 1u64].to_u16() << 8u16))
+        let wf1 = f16_bits_to_f32(w_bytes[r1_off + ib].to_u16() | (w_bytes[r1_off + ib + 1u64].to_u16() << 8u16))
+        let wf2 = f16_bits_to_f32(w_bytes[r2_off + ib].to_u16() | (w_bytes[r2_off + ib + 1u64].to_u16() << 8u16))
+        let xv0 = x[x0_off + i]
+        let xv1 = x[x1_off + i]
+        let xv2 = x[x2_off + i]
+        let xv3 = x[x3_off + i]
+        s00 = s00 + wf0 * xv0
+        s01 = s01 + wf0 * xv1
+        s02 = s02 + wf0 * xv2
+        s03 = s03 + wf0 * xv3
+        s10 = s10 + wf1 * xv0
+        s11 = s11 + wf1 * xv1
+        s12 = s12 + wf1 * xv2
+        s13 = s13 + wf1 * xv3
+        s20 = s20 + wf2 * xv0
+        s21 = s21 + wf2 * xv1
+        s22 = s22 + wf2 * xv2
+        s23 = s23 + wf2 * xv3
+        i = i + 1u64
+    }
+
+    dst[o0 + r] = s00
+    dst[o1 + r] = s01
+    dst[o2 + r] = s02
+    dst[o3 + r] = s03
+    dst[o0 + r + 1u64] = s10
+    dst[o1 + r + 1u64] = s11
+    dst[o2 + r + 1u64] = s12
+    dst[o3 + r + 1u64] = s13
+    dst[o0 + r + 2u64] = s20
+    dst[o1 + r + 2u64] = s21
+    dst[o2 + r + 2u64] = s22
+    dst[o3 + r + 2u64] = s23
+}
+
+/// 4-token-tiled hardware F16C + AVX2 FMA with custom token stride (`tok_stride`),
+/// enabling zero-copy / zero-Im2Col token-major `conv1d` directly over `[in_len, in_ch]`!
+@overflow(wrap)
+pub fn dot_f16_f32_4tokens_strided_simd(
+    w_bytes: [u8],
+    w_off: u64,
+    x: [f32],
+    x0_off: u64,
+    tok_stride: u64,
+    cols: u64,
+) -> (f32, f32, f32, f32) {
+    let x1_off = x0_off + tok_stride
+    let x2_off = x1_off + tok_stride
+    let x3_off = x2_off + tok_stride
     let a0 = std.simd.f32x8.splat(0.0f32)
     let a1 = std.simd.f32x8.splat(0.0f32)
     let a2 = std.simd.f32x8.splat(0.0f32)
@@ -189,12 +318,19 @@ pub fn dot_f16_f32_4tokens_simd(w_bytes: [u8], w_off: u64, x: [f32], x0_off: u64
     (s0, s1, s2, s3)
 }
 
-/// 4-token-tiled FP32 SIMD: loads 1 FP32 weight row ONCE and multiplies 4 activation tokens!
+/// 4-token-tiled FP32 SIMD with custom token stride (`tok_stride`) for zero-copy token-major `conv1d`.
 @overflow(wrap)
-pub fn dot_f32_4tokens_simd(w: [f32], w_off: u64, x: [f32], x0_off: u64, cols: u64) -> (f32, f32, f32, f32) {
-    let x1_off = x0_off + cols
-    let x2_off = x1_off + cols
-    let x3_off = x2_off + cols
+pub fn dot_f32_4tokens_strided_simd(
+    w: [f32],
+    w_off: u64,
+    x: [f32],
+    x0_off: u64,
+    tok_stride: u64,
+    cols: u64,
+) -> (f32, f32, f32, f32) {
+    let x1_off = x0_off + tok_stride
+    let x2_off = x1_off + tok_stride
+    let x3_off = x2_off + tok_stride
     let a0 = std.simd.f32x8.splat(0.0f32)
     let a1 = std.simd.f32x8.splat(0.0f32)
     let a2 = std.simd.f32x8.splat(0.0f32)
@@ -221,6 +357,16 @@ pub fn dot_f32_4tokens_simd(w: [f32], w_off: u64, x: [f32], x0_off: u64, cols: u
         i = i + 1u64
     }
     (s0, s1, s2, s3)
+}
+
+/// 4-token-tiled hardware F16C + AVX2 FMA: loads 1 F16 weight row ONCE and multiplies 4 activation tokens!
+pub fn dot_f16_f32_4tokens_simd(w_bytes: [u8], w_off: u64, x: [f32], x0_off: u64, cols: u64) -> (f32, f32, f32, f32) {
+    dot_f16_f32_4tokens_strided_simd(w_bytes, w_off, x, x0_off, cols, cols)
+}
+
+/// 4-token-tiled FP32 SIMD: loads 1 FP32 weight row ONCE and multiplies 4 activation tokens!
+pub fn dot_f32_4tokens_simd(w: [f32], w_off: u64, x: [f32], x0_off: u64, cols: u64) -> (f32, f32, f32, f32) {
+    dot_f32_4tokens_strided_simd(w, w_off, x, x0_off, cols, cols)
 }
 
 /// Hardware SIMD AXPY: `dst[dst_off + i] += scale * src[src_off + i]` for `i in 0..len`.
@@ -336,8 +482,8 @@ pub fn dot_q8_0_q8_0_simd(w_blocks: [u8], x_blocks: [u8], n_blocks: u64) -> f32 
     total
 }
 
-/// 4-row-tiled Q8_0 x pre-quantized activation dot product (`i16x16.widen_i8` + `i16x16.madd`).
-/// Loads and widens activation `x` ONCE for 4 weight rows simultaneously (cuts LM-head `proj_out` time nearly in half!).
+/// 4-row-tiled Q8_0 x pre-quantized activation dot product (`i16x16.widen_i8` + `i16x16.madd` + `f32x8.fma`).
+/// Accumulates in 4 YMM `f32x8` vectors (ZERO horizontal `reduce_add` stalls inside the inner loop!).
 @overflow(wrap)
 pub fn dot_q8_0_prequant_4rows_simd(
     w_blocks: [u8],
@@ -350,10 +496,10 @@ pub fn dot_q8_0_prequant_4rows_simd(
     let r1_off = r0_off + row_bytes
     let r2_off = r1_off + row_bytes
     let r3_off = r2_off + row_bytes
-    let t0 = 0.0f32
-    let t1 = 0.0f32
-    let t2 = 0.0f32
-    let t3 = 0.0f32
+    let a0 = std.simd.f32x8.splat(0.0f32)
+    let a1 = std.simd.f32x8.splat(0.0f32)
+    let a2 = std.simd.f32x8.splat(0.0f32)
+    let a3 = std.simd.f32x8.splat(0.0f32)
     let b_off = 0u64
     let x_off = 0u64
     let b = 0u64
@@ -368,7 +514,7 @@ pub fn dot_q8_0_prequant_4rows_simd(
             std.simd.i16x16.madd(std.simd.i16x16.widen_i8(std.simd.i8x16.load(w_blocks, o0 + 2u64)), x_lo),
             std.simd.i16x16.madd(std.simd.i16x16.widen_i8(std.simd.i8x16.load(w_blocks, o0 + 18u64)), x_hi),
         )
-        t0 = t0 + std.simd.i32x8.reduce_add(p0).to_f32() * (ws0 * xs)
+        a0 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(p0), std.simd.f32x8.splat(ws0 * xs), a0)
 
         let o1 = r1_off + b_off
         let ws1 = f16_bits_to_f32(w_blocks[o1].to_u16() | (w_blocks[o1 + 1u64].to_u16() << 8u16))
@@ -376,7 +522,7 @@ pub fn dot_q8_0_prequant_4rows_simd(
             std.simd.i16x16.madd(std.simd.i16x16.widen_i8(std.simd.i8x16.load(w_blocks, o1 + 2u64)), x_lo),
             std.simd.i16x16.madd(std.simd.i16x16.widen_i8(std.simd.i8x16.load(w_blocks, o1 + 18u64)), x_hi),
         )
-        t1 = t1 + std.simd.i32x8.reduce_add(p1).to_f32() * (ws1 * xs)
+        a1 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(p1), std.simd.f32x8.splat(ws1 * xs), a1)
 
         let o2 = r2_off + b_off
         let ws2 = f16_bits_to_f32(w_blocks[o2].to_u16() | (w_blocks[o2 + 1u64].to_u16() << 8u16))
@@ -384,7 +530,7 @@ pub fn dot_q8_0_prequant_4rows_simd(
             std.simd.i16x16.madd(std.simd.i16x16.widen_i8(std.simd.i8x16.load(w_blocks, o2 + 2u64)), x_lo),
             std.simd.i16x16.madd(std.simd.i16x16.widen_i8(std.simd.i8x16.load(w_blocks, o2 + 18u64)), x_hi),
         )
-        t2 = t2 + std.simd.i32x8.reduce_add(p2).to_f32() * (ws2 * xs)
+        a2 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(p2), std.simd.f32x8.splat(ws2 * xs), a2)
 
         let o3 = r3_off + b_off
         let ws3 = f16_bits_to_f32(w_blocks[o3].to_u16() | (w_blocks[o3 + 1u64].to_u16() << 8u16))
@@ -392,13 +538,18 @@ pub fn dot_q8_0_prequant_4rows_simd(
             std.simd.i16x16.madd(std.simd.i16x16.widen_i8(std.simd.i8x16.load(w_blocks, o3 + 2u64)), x_lo),
             std.simd.i16x16.madd(std.simd.i16x16.widen_i8(std.simd.i8x16.load(w_blocks, o3 + 18u64)), x_hi),
         )
-        t3 = t3 + std.simd.i32x8.reduce_add(p3).to_f32() * (ws3 * xs)
+        a3 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(p3), std.simd.f32x8.splat(ws3 * xs), a3)
 
         b_off = b_off + Q8_0_BLOCK_BYTES
         x_off = x_off + 32u64
         b = b + 1u64
     }
-    (t0, t1, t2, t3)
+    (
+        std.simd.f32x8.reduce_add(a0),
+        std.simd.f32x8.reduce_add(a1),
+        std.simd.f32x8.reduce_add(a2),
+        std.simd.f32x8.reduce_add(a3),
+    )
 }
 
 /// Convert raw little-endian F32 bytes directly to packed F16 bytes across `PoolTasks` (zero intermediate `Vec<f32>`!).
@@ -504,10 +655,10 @@ pub fn quantize_raw_f32_bytes_to_q8_0_par(raw_f32: [u8], rows: u64, cols: u64) -
     out
 }
 
-/// Fast Q8_0 x pre-quantized activation dot product with pre-decoded activation scales (`x_scales[b]`).
+/// Fast Q8_0 x pre-quantized activation dot product using `f32x8.fma` accumulation (1 horizontal reduce per row!).
 @overflow(wrap)
 pub fn dot_q8_0_prequant_simd(w_blocks: [u8], w_row_off: u64, x_quants: [u8], x_scales: [f32], n_blocks: u64) -> f32 {
-    let total = 0.0f32
+    let acc = std.simd.f32x8.splat(0.0f32)
     let w_off = w_row_off
     let x_off = 0u64
     let b = 0u64
@@ -518,15 +669,13 @@ pub fn dot_q8_0_prequant_simd(w_blocks: [u8], w_row_off: u64, x_quants: [u8], x_
         let x_lo = std.simd.i16x16.widen_i8(std.simd.i8x16.load(x_quants, x_off))
         let w_hi = std.simd.i16x16.widen_i8(std.simd.i8x16.load(w_blocks, q_off + 16u64))
         let x_hi = std.simd.i16x16.widen_i8(std.simd.i8x16.load(x_quants, x_off + 16u64))
-        let p_lo = std.simd.i16x16.madd(w_lo, x_lo)
-        let p_hi = std.simd.i16x16.madd(w_hi, x_hi)
-        let isum = std.simd.i32x8.reduce_add(std.simd.i32x8.wrapping_add(p_lo, p_hi))
-        total = total + isum.to_f32() * (ws * x_scales[b])
+        let p = std.simd.i32x8.wrapping_add(std.simd.i16x16.madd(w_lo, x_lo), std.simd.i16x16.madd(w_hi, x_hi))
+        acc = std.simd.f32x8.fma(std.simd.i32x8.to_f32(p), std.simd.f32x8.splat(ws * x_scales[b]), acc)
         w_off = w_off + Q8_0_BLOCK_BYTES
         x_off = x_off + 32u64
         b = b + 1u64
     }
-    total
+    std.simd.f32x8.reduce_add(acc)
 }
 
 /// Quantize activation vector `x` into contiguous `i8` blocks + pre-decoded `f32` scales using branchless SIMD rounding!
@@ -654,11 +803,10 @@ pub fn dot_q4_0_f32(w_blocks: [u8], x: [f32], n_blocks: u64) -> f32 {
     total
 }
 
-/// SIMD Q4_0 x pre-quantized Q8_0 activation dot product using `i16x16.madd` (`vpmaddwd`)!
-/// Unpacks 16 nibble bytes into two `i16x16` signed vectors via hardware shifts/masks — 4x faster than scalar Q4_0!
+/// SIMD Q4_0 x pre-quantized Q8_0 activation dot product using `i16x16.madd` + `f32x8.fma` accumulation!
 @overflow(wrap)
 pub fn dot_q4_0_prequant_simd(w_blocks: [u8], w_row_off: u64, x_quants: [u8], x_scales: [f32], n_blocks: u64) -> f32 {
-    let total = 0.0f32
+    let acc = std.simd.f32x8.splat(0.0f32)
     let w_off = w_row_off
     let x_off = 0u64
     let mask_lo = std.simd.u8x16.splat(0x0Fu8)
@@ -667,20 +815,93 @@ pub fn dot_q4_0_prequant_simd(w_blocks: [u8], w_row_off: u64, x_quants: [u8], x_
     while b < n_blocks {
         let ws = f16_bits_to_f32(w_blocks[w_off].to_u16() | (w_blocks[w_off + 1u64].to_u16() << 8u16))
         let packed = std.simd.u8x16.load(w_blocks, w_off + 2u64)
-        // Low nibbles: j in 0..16, high nibbles: j in 16..32.
         let lo_u8 = packed & mask_lo
         let hi_u8 = (packed >> 4u8) & mask_lo
         let w_lo = std.simd.i16x16.wrapping_sub(std.simd.i16x16.widen_u8(lo_u8), bias8)
         let w_hi = std.simd.i16x16.wrapping_sub(std.simd.i16x16.widen_u8(hi_u8), bias8)
         let x_lo = std.simd.i16x16.widen_i8(std.simd.i8x16.load(x_quants, x_off))
         let x_hi = std.simd.i16x16.widen_i8(std.simd.i8x16.load(x_quants, x_off + 16u64))
-        let p_lo = std.simd.i16x16.madd(w_lo, x_lo)
-        let p_hi = std.simd.i16x16.madd(w_hi, x_hi)
-        let isum = std.simd.i32x8.reduce_add(std.simd.i32x8.wrapping_add(p_lo, p_hi))
-        total = total + isum.to_f32() * (ws * x_scales[b])
+        let p = std.simd.i32x8.wrapping_add(std.simd.i16x16.madd(w_lo, x_lo), std.simd.i16x16.madd(w_hi, x_hi))
+        acc = std.simd.f32x8.fma(std.simd.i32x8.to_f32(p), std.simd.f32x8.splat(ws * x_scales[b]), acc)
         w_off = w_off + Q4_0_BLOCK_BYTES
         x_off = x_off + 32u64
         b = b + 1u64
     }
-    total
+    std.simd.f32x8.reduce_add(acc)
+}
+
+/// 4-row-tiled SIMD Q4_0 x pre-quantized Q8_0 activation dot product (`i16x16.madd` + `f32x8.fma`).
+/// Loads activation `x` ONCE for 4 Q4_0 rows simultaneously with zero per-block horizontal reductions!
+@overflow(wrap)
+pub fn dot_q4_0_prequant_4rows_simd(
+    w_blocks: [u8],
+    r0_off: u64,
+    row_bytes: u64,
+    x_quants: [u8],
+    x_scales: [f32],
+    n_blocks: u64,
+) -> (f32, f32, f32, f32) {
+    let r1_off = r0_off + row_bytes
+    let r2_off = r1_off + row_bytes
+    let r3_off = r2_off + row_bytes
+    let a0 = std.simd.f32x8.splat(0.0f32)
+    let a1 = std.simd.f32x8.splat(0.0f32)
+    let a2 = std.simd.f32x8.splat(0.0f32)
+    let a3 = std.simd.f32x8.splat(0.0f32)
+    let mask_lo = std.simd.u8x16.splat(0x0Fu8)
+    let bias8 = std.simd.i16x16.splat(8i16)
+    let b_off = 0u64
+    let x_off = 0u64
+    let b = 0u64
+    while b < n_blocks {
+        let xs = x_scales[b]
+        let x_lo = std.simd.i16x16.widen_i8(std.simd.i8x16.load(x_quants, x_off))
+        let x_hi = std.simd.i16x16.widen_i8(std.simd.i8x16.load(x_quants, x_off + 16u64))
+
+        let o0 = r0_off + b_off
+        let ws0 = f16_bits_to_f32(w_blocks[o0].to_u16() | (w_blocks[o0 + 1u64].to_u16() << 8u16))
+        let pk0 = std.simd.u8x16.load(w_blocks, o0 + 2u64)
+        let p0 = std.simd.i32x8.wrapping_add(
+            std.simd.i16x16.madd(std.simd.i16x16.wrapping_sub(std.simd.i16x16.widen_u8(pk0 & mask_lo), bias8), x_lo),
+            std.simd.i16x16.madd(std.simd.i16x16.wrapping_sub(std.simd.i16x16.widen_u8((pk0 >> 4u8) & mask_lo), bias8), x_hi),
+        )
+        a0 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(p0), std.simd.f32x8.splat(ws0 * xs), a0)
+
+        let o1 = r1_off + b_off
+        let ws1 = f16_bits_to_f32(w_blocks[o1].to_u16() | (w_blocks[o1 + 1u64].to_u16() << 8u16))
+        let pk1 = std.simd.u8x16.load(w_blocks, o1 + 2u64)
+        let p1 = std.simd.i32x8.wrapping_add(
+            std.simd.i16x16.madd(std.simd.i16x16.wrapping_sub(std.simd.i16x16.widen_u8(pk1 & mask_lo), bias8), x_lo),
+            std.simd.i16x16.madd(std.simd.i16x16.wrapping_sub(std.simd.i16x16.widen_u8((pk1 >> 4u8) & mask_lo), bias8), x_hi),
+        )
+        a1 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(p1), std.simd.f32x8.splat(ws1 * xs), a1)
+
+        let o2 = r2_off + b_off
+        let ws2 = f16_bits_to_f32(w_blocks[o2].to_u16() | (w_blocks[o2 + 1u64].to_u16() << 8u16))
+        let pk2 = std.simd.u8x16.load(w_blocks, o2 + 2u64)
+        let p2 = std.simd.i32x8.wrapping_add(
+            std.simd.i16x16.madd(std.simd.i16x16.wrapping_sub(std.simd.i16x16.widen_u8(pk2 & mask_lo), bias8), x_lo),
+            std.simd.i16x16.madd(std.simd.i16x16.wrapping_sub(std.simd.i16x16.widen_u8((pk2 >> 4u8) & mask_lo), bias8), x_hi),
+        )
+        a2 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(p2), std.simd.f32x8.splat(ws2 * xs), a2)
+
+        let o3 = r3_off + b_off
+        let ws3 = f16_bits_to_f32(w_blocks[o3].to_u16() | (w_blocks[o3 + 1u64].to_u16() << 8u16))
+        let pk3 = std.simd.u8x16.load(w_blocks, o3 + 2u64)
+        let p3 = std.simd.i32x8.wrapping_add(
+            std.simd.i16x16.madd(std.simd.i16x16.wrapping_sub(std.simd.i16x16.widen_u8(pk3 & mask_lo), bias8), x_lo),
+            std.simd.i16x16.madd(std.simd.i16x16.wrapping_sub(std.simd.i16x16.widen_u8((pk3 >> 4u8) & mask_lo), bias8), x_hi),
+        )
+        a3 = std.simd.f32x8.fma(std.simd.i32x8.to_f32(p3), std.simd.f32x8.splat(ws3 * xs), a3)
+
+        b_off = b_off + Q4_0_BLOCK_BYTES
+        x_off = x_off + 32u64
+        b = b + 1u64
+    }
+    (
+        std.simd.f32x8.reduce_add(a0),
+        std.simd.f32x8.reduce_add(a1),
+        std.simd.f32x8.reduce_add(a2),
+        std.simd.f32x8.reduce_add(a3),
+    )
 }

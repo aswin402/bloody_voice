@@ -143,10 +143,10 @@ priv fn band_to_0_100(spec: [f32], lo: u64, hi: u64, gate_sq: f32, overall: f32)
 }
 
 /// Zero-allocation reusable 512-pt FFT + Hann window speech spectrum analyzer for the 50 Hz daemon loop!
-/// Precomputes bit-reversal indices, Hann window, and all FFT twiddles once (zero `sin_cos()` or heap allocs per frame!).
+/// Precomputes bit-reversal indices, adaptive Hann window, and all FFT twiddles once (zero `sin_cos()` or allocs per frame!).
 pub struct SpectrumAnalyzer {
     priv n_fft: u64
-    priv hann_320: Vec<f32>
+    priv hann_win: Vec<f32>
     priv bitrev: Vec<u64>
     priv tw_cos: Vec<f32>
     priv tw_sin: Vec<f32>
@@ -167,7 +167,6 @@ pub fn SpectrumAnalyzer.new_512() -> SpectrumAnalyzer {
         }
         j = j ^ bit
     }
-    // Store stage twiddles sequentially: sum_{s=1..9} 2^(s-1) = 511 entries.
     let tw_cos = Vec.with_capacity<f32>(n)
     let tw_sin = Vec.with_capacity<f32>(n)
     let len = 2u64
@@ -183,7 +182,7 @@ pub fn SpectrumAnalyzer.new_512() -> SpectrumAnalyzer {
     }
     SpectrumAnalyzer {
         n_fft: n
-        hann_320: hann_window(FRAME_SAMPLES_20MS)
+        hann_win: hann_window(FRAME_SAMPLES_20MS)
         bitrev
         tw_cos
         tw_sin
@@ -207,13 +206,15 @@ pub fn SpectrumAnalyzer.analyze_7_into(mut sa: SpectrumAnalyzer, frame: [f32], n
 
     let n = sa.n_fft
     let n_copy = std.num.min(frame.len(), n)
-    let use_pre_hann = n_copy == sa.hann_320.len()
+    // Adapt and cache Hann window automatically if caller switches frame length (e.g. 320 vs 512 samples).
+    if sa.hann_win.len() != n_copy {
+        sa.hann_win = hann_window(n_copy)
+    }
     // Fill bit-reversed input directly (skips separate bit-reversal swap pass!).
     for i in 0..n {
         let rev = sa.bitrev[i]
         let sample = if rev < n_copy {
-            let w = if use_pre_hann { sa.hann_320[rev] } else { 1.0f32 }
-            frame[rev] * w
+            frame[rev] * sa.hann_win[rev]
         } else {
             0.0f32
         }

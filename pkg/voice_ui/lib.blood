@@ -79,35 +79,45 @@ pub struct PillState {
 }
 
 pub fn encode_phase_code(phase: str) -> i32 {
-    if phase == "listening" { return 1i32 }
-    if phase == "transcribing" { return 2i32 }
-    if phase == "done" { return 3i32 }
-    if phase == "offline" { return 4i32 }
-    0i32
+    match phase {
+        "listening" => 1i32
+        "transcribing" => 2i32
+        "done" => 3i32
+        "offline" => 4i32
+        _ => 0i32
+    }
 }
 
 pub fn encode_theme_code(theme: str) -> i32 {
-    if theme == "glass" { return 1i32 }
-    if theme == "snow" { return 2i32 }
-    if theme == "crimson" { return 3i32 }
-    0i32
+    match theme {
+        "glass" => 1i32
+        "snow" => 2i32
+        "crimson" => 3i32
+        _ => 0i32
+    }
 }
 
 pub fn encode_size_code(size: str) -> i32 {
-    if size == "small" { return 0i32 }
-    if size == "large" { return 2i32 }
-    1i32
+    match size {
+        "small" => 0i32
+        "large" => 2i32
+        _ => 1i32
+    }
 }
 
 pub fn encode_wave_code(wave: str) -> i32 {
-    if wave == "wide" { return 1i32 }
-    if wave == "dots" { return 2i32 }
-    0i32
+    match wave {
+        "wide" => 1i32
+        "dots" => 2i32
+        _ => 0i32
+    }
 }
 
 pub fn encode_style_code(style: str) -> i32 {
-    if style == "realtime" { return 1i32 }
-    0i32
+    match style {
+        "realtime" => 1i32
+        _ => 0i32
+    }
 }
 
 /// Strip NUL bytes cleanly so arbitrary text never fails `CStr.from_str`.
@@ -115,70 +125,70 @@ pub fn sanitize_c_text(s: str) -> str {
     s.replace("\0", "")
 }
 
-/// Parse a raw dropdown/button command string emitted by the native pill into a typed `PillAction`.
+/// Parse a raw dropdown/button command string emitted by the native pill into a typed `PillAction`
+/// using structured `:` token dispatch (zero hardcoded prefix byte offsets!).
 pub fn parse_pill_command(raw: str) -> PillAction {
     let cmd = raw.trim()
     if cmd.is_empty() { return .None }
-    if cmd == "toggle" { return .Toggle }
-    if cmd == "cancel" { return .Cancel }
-    if cmd == "replay" { return .Replay }
-    if cmd == "auth_portal" { return .AuthPortal }
-    if cmd == "quit" { return .Quit }
-    if cmd == "ui:ontop:toggle" { return .ToggleAlwaysOnTop }
-
-    if cmd.starts_with("mode:") {
-        let val = slice_after_prefix(cmd, 5u64)
+    match cmd {
+        "toggle" => return .Toggle
+        "cancel" => return .Cancel
+        "replay" => return .Replay
+        "auth_portal" => return .AuthPortal
+        "quit" => return .Quit
+        "ui:ontop:toggle" => return .ToggleAlwaysOnTop
+        _ => {}
+    }
+    let parts = cmd.split(":")
+    if parts.len() < 2u64 {
+        return .None
+    }
+    let head = parts[0]
+    if head == "mode" {
+        let val = parts[1].trim()
         if val == "realtime" || val == "record" {
             return .SetDictationStyle { style: val }
         }
+        return .None
     }
-    if cmd.starts_with("model:") {
-        let target = slice_after_prefix(cmd, 6u64)
+    if head == "model" {
+        // Rejoin in case a model path/target itself contains ':'.
+        let rest: Vec<str> = []
+        for i in 1..parts.len() { rest.push(parts[i].clone()) }
+        let target = std.text.join(rest, ":").trim()
         if !target.is_empty() {
             return .SwitchModel { target }
         }
+        return .None
     }
-    if cmd.starts_with("pull:") {
-        let id = slice_after_prefix(cmd, 5u64)
+    if head == "pull" {
+        let rest: Vec<str> = []
+        for i in 1..parts.len() { rest.push(parts[i].clone()) }
+        let id = std.text.join(rest, ":").trim()
         if !id.is_empty() {
             return .PullModel { id }
         }
+        return .None
     }
-    if cmd.starts_with("ui:theme:") {
-        let theme = slice_after_prefix(cmd, 9u64)
-        if !theme.is_empty() {
-            return .SetTheme { theme }
+    if head == "ui" && parts.len() >= 3u64 {
+        let sub = parts[1].trim()
+        let val = parts[2].trim()
+        if val.is_empty() {
+            return .None
         }
-    }
-    if cmd.starts_with("ui:size:") {
-        let size = slice_after_prefix(cmd, 8u64)
-        if !size.is_empty() {
-            return .SetSize { size }
-        }
-    }
-    if cmd.starts_with("ui:opacity:") {
-        let op_s = slice_after_prefix(cmd, 11u64)
-        if (try std.num.parse_u64(op_s)).ok() is .Some(n) {
-            return .SetOpacity { opacity: std.num.clamp(n, 65u64, 100u64).to_u8() }
-        }
-    }
-    if cmd.starts_with("ui:wave:") {
-        let wave = slice_after_prefix(cmd, 8u64)
-        if !wave.is_empty() {
-            return .SetWaveStyle { wave }
+        match sub {
+            "theme" => return .SetTheme { theme: val }
+            "size" => return .SetSize { size: val }
+            "wave" => return .SetWaveStyle { wave: val }
+            "opacity" => {
+                if (try std.num.parse_u64(val)).ok() is .Some(n) {
+                    return .SetOpacity { opacity: std.num.clamp(n, 65u64, 100u64).to_u8() }
+                }
+            }
+            _ => {}
         }
     }
     .None
-}
-
-priv fn slice_after_prefix(s: str, prefix_len: u64) -> str {
-    let b: [u8] = s
-    if b.len() <= prefix_len {
-        return ""
-    }
-    let out = std.bytes.Bytes.with_capacity(b.len() - prefix_len)
-    out.push_bytes(b[prefix_len..b.len()])
-    (std.bytes.Bytes.into_str(move out) ?? "").trim()
 }
 
 /// Owned handle to a live native floating pill window (linear so the window is always destroyed cleanly).
@@ -572,13 +582,17 @@ pub struct TrayState {
 /// Parse a raw command string emitted by the System Bar / Tray into a typed `TrayAction`.
 pub fn parse_tray_command(raw: str) -> TrayAction {
     let cmd = raw.trim()
-    if cmd.is_empty() { return .None }
-    if cmd == "power_toggle" { return .PowerToggle }
-    if cmd == "toggle" { return .ToggleDictation }
-    if cmd == "pill_toggle" { return .PillToggle }
-    if cmd == "quit" { return .Quit }
-    if cmd.starts_with("mode:") {
-        let val = slice_after_prefix(cmd, 5u64)
+    match cmd {
+        "" => return .None
+        "power_toggle" => return .PowerToggle
+        "toggle" => return .ToggleDictation
+        "pill_toggle" => return .PillToggle
+        "quit" => return .Quit
+        _ => {}
+    }
+    let parts = cmd.split(":")
+    if parts.len() == 2u64 && parts[0] == "mode" {
+        let val = parts[1].trim()
         if val == "realtime" || val == "record" {
             return .SetDictationStyle { style: val }
         }

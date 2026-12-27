@@ -4,6 +4,43 @@ All notable user-facing changes to **bloody_voice** are documented in this file.
 
 ---
 
+## v0.0.4 — 2026-12-27
+
+A full-codebase audit and 5-round performance/reliability release that replaces brittle string hacks, `if/else` ladders, and idle UI polling with proper data structures and BLIS-style AVX2 SIMD kernels — making offline transcription **21%–40% faster (`1.27×–1.40×`, up to 68× real-time)**, speeding up quantized SIMD kernels by **1.77×–2.44×**, and cutting Desktop App idle CPU usage by **7.6× (`1.90%` → `0.25%`)**.
+
+### ⚡ Performance
+
+- **1.27×–1.40× Faster Offline Speech-to-Text (`21 ms` short clips, `84 ms` 5 s, `830 ms` 29.4 s — sub-second for 30 s speech!):**
+  - Added a **3×4 register-tiled, L2-blocked F16C + AVX2 FMA GEMM microkernel** (`gemm_f16_3rows_4tokens_strided_simd`, 12 FMAs per 7 loads fitting cleanly in all 16 YMM registers over 32-token L2 panels), cutting L3 weight traffic by **~8×**.
+  - Replaced Moonshine's Im2Col + transpose stem with **Zero-Im2Col, Zero-Transpose token-major `Conv1d`** (`conv1d_mono_to_seq_major_par`, `group_norm_1_seq_major_in_place_par`, `conv1d_token_major_par`) backed by multi-core K-major F16 pre-transposition at load time.
+  - Replaced scalar `libm` transcendental calls in hot attention/activation loops with **8-wide AVX2 SIMD** `fast_exp_f32x8` (Cody-Waite range reduction + degree-6 polynomial + branchless IEEE-754 `rotate_left` bitcast), sign-free Abramowitz &amp; Stegun 7.1.26 `fast_gelu_f32x8`, `fast_tanh_f32x8`, fused `swiglu_split_into` / `swiglu_mul_in_place`, and 100% SIMD `softmax_in_place_len`.
+  - Upgraded `Q8_0` and `Q4_0` dot products to accumulate in `f32x8.fma` vectors without per-block horizontal `reduce_add` stalls and added 4-row-tiled `Q4_0` (**1.77× faster `512×512` `Q8_0`**, **2.44× faster `512×512` `Q4_0`**, **1.90× faster `2048×2048` `Q4_0`**).
+  - Upgraded `KvCache` to head-major `[layer, kv_head, pos, head_dim]` with GQA KV-group sharing, upgraded `bidirectional_attention_par` to **4-query-tiled AVX2**, fused decoder `self_qkv` via `WeightMatrix.concat_rows`, and split `SlmModel.forward_hidden_step` to skip $P - 1$ redundant `[151936 × dim]` LM-head projections during prompt prefill.
+- **7.6× Lower Desktop App Idle CPU (`1.90%` → `0.25%` CPU):**
+  - Gated GTK3/Cairo pill repaints with dirty-flag tracking (**0 Cairo redraws/sec when idle or hidden** vs 71/sec), switched animations/VU ballistics to monotonic wall-clock time, added adaptive HUD polling (`50 Hz` active / `4 Hz` idle / `0 Hz` OFF), Blood-side `TrayState` deduplication (0 idle FFI allocations), mtime-gated config/model scans, and zero-allocation `WarmMic.pump_frame_into`.
+
+### 🧠 Algorithmic &amp; Accuracy Improvements
+
+- **Exact 256-Byte GPT-2 Tokenizer &amp; $O(L \log L)$ Min-Heap BPE (`pkg/voice_tok`):** Replaced the hardcoded 7-entry GPT-2 decode map and $O(L^2)$ string-merge loop with the exact 256-byte `bytes_to_unicode()` bijection, precomputed `id_to_bytes` zero-`.replace()` decode, atomic special-token pre-splitting (`<|im_start|>` etc.), `u64`-packed merge keys, and an $O(L \log L)$ doubly-linked-list + min-heap BPE encoder.
+- **LocalAgreement-2 Bounded Rolling-Window Streaming (`pkg/voice_asr/stream.blood`):** Added `word_lcp_len` prefix stabilization and `merge_overlap_words` boundary deduplication over a bounded 12 s / 1.5 s-overlap rolling window ($O(T)$ compute).
+- **Zero-Hardcoding Cleaner &amp; Fixed 6 Real-World English/Code Bugs (`pkg/voice_core`):**
+  - Fixed `"today we actually use Rust"`, `"don't scratch that itch"`, `"10 - 5 equals 5"`, `"red dot on screen"` (Code mode), `"she had had enough"`, abbreviations (`"e.g."`), and self-containing dictionary double-expansion (`"flow" → "Wispr Flow"`).
+  - Upgraded dictionary application to single-pass first-byte-indexed longest-match with UTF-8 word boundaries, workspace `@file` tagging to a pre-indexed `Map`, app-mode routing to token matching (so `"BarcodeScanner"` no longer matches `"code"`), and `learn_corrections` to LCS alignment.
+- **Audio DSP &amp; Anti-Hallucination Hardening (`pkg/voice_dsp`):** Upgraded resampling to Hann-windowed sinc anti-aliasing for all downsample ratios `> 1.01`, added zero-click DC filter + per-sample AGC ramp, adaptive cached Hann windows in `SpectrumAnalyzer`, and temporal RMS modulation depth (`rms_cv >= 0.24`) in `condition_speech_for_asr` to preserve **0/4** noise hallucinations.
+
+### 🐛 Reliability, Security &amp; C-Bridge Fixes
+
+- **Replaced Brittle Ladders &amp; Offsets:** Replaced the 95-line US-QWERTY `if` chain with an $O(1)$ `ASCII_EVDEV_LUT: [u16; 128]`, replaced `evdev` and `voice_ui` `if` chains with `match`, and replaced hardcoded byte-offset slices in UI command parsing with `.split(":")` dispatch.
+- **Fixed Native C-Bridge &amp; Shell Bugs:** Fixed `GtkMenu` widget leaks and cleanup in `gtk_pill.c`, fixed Cairo premultiplied→straight alpha SNI tray icons in `tray_sni.c`, fixed uninitialized Win32 `CreateBitmap` mask in `tray_win.c`, guaranteed `Ctrl`/`Shift` release on error in `portal_input.c`, fixed non-blocking short-write &amp; native `struct input_event` serialization in `uinput_ioctl.c`, fixed `cmd_hud` EOF 100% CPU busy-spin, and added `Gio.Cancellable` + `_destroyed` teardown guards in the GNOME Shell extension.
+- **Config &amp; Download Hardening:** Atomic config writes (`std.sys.Fs.write_atomic`), $O(1)$ `OpenHow.Append` history writes, proper HTTP `transfer-encoding` + overflow-safe chunked hex parsing, dynamic multipart nonce boundaries, `$HF_ENDPOINT` support, resumable stall-guarded downloads, and path-traversal checks.
+
+### 🔧 Verification
+
+- Full 10-package workspace passes `blood check`, `blood lint` (**0 warnings**), and `blood test` (**52/52 tests**, including AVX2 `exp`/`gelu`/`tanh`/`silu`/`softmax` `< 1e-5` parity vs `libm`, zero-Im2Col `Conv1d` parity, `Q4_0` 4-row-tiled parity, and `LocalAgreement-2` tests).
+- Verified live on Ubuntu GNOME Wayland (`0.25%` steady-state Desktop App idle CPU, `0.44%` daemon idle CPU, `0` zombies across `OFF → ON → quit`).
+
+---
+
 ## v0.0.3 — 2026-12-27
 
 Adds a standalone cross-platform **Desktop App** (`bloody-voice app`) with a **one-click ON / OFF toggle right in your system notification bar** (like Wi-Fi &amp; Bluetooth) — eliminating any need for browser or IDE extensions while giving you instant mic kill-switch control across every app on your machine.

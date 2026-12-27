@@ -418,19 +418,38 @@ int32_t bv_portal_send_paste(int32_t is_terminal) {
         return -1;
     }
     // Linux evdev keycodes: KEY_LEFTCTRL=29, KEY_LEFTSHIFT=42, KEY_V=47
+    // Always release pressed modifier keys on any failure so Ctrl/Shift can NEVER get stuck!
+    int rc = 0;
+    int ctrl_down = 0;
+    int shift_down = 0;
+
     if (send_keycode_event_sync(29, 1u) != 0) return -1;
+    ctrl_down = 1;
     if (is_terminal) {
-        if (send_keycode_event_sync(42, 1u) != 0) return -1;
+        if (send_keycode_event_sync(42, 1u) != 0) {
+            rc = -1;
+            goto cleanup;
+        }
+        shift_down = 1;
     }
     g_usleep(6000);
-    if (send_keycode_event_sync(47, 1u) != 0) return -1;
+    if (send_keycode_event_sync(47, 1u) != 0) {
+        rc = -1;
+        goto cleanup;
+    }
     g_usleep(6000);
-    if (send_keycode_event_sync(47, 0u) != 0) return -1;
-    if (is_terminal) {
+    if (send_keycode_event_sync(47, 0u) != 0) {
+        rc = -1;
+    }
+
+cleanup:
+    if (shift_down) {
         (void)send_keycode_event_sync(42, 0u);
     }
-    (void)send_keycode_event_sync(29, 0u);
-    return 0;
+    if (ctrl_down) {
+        (void)send_keycode_event_sync(29, 0u);
+    }
+    return rc;
 }
 
 void bv_portal_close(void) {

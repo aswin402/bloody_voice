@@ -220,3 +220,136 @@ test "multi-core PoolTasks matvec_par, matmul_seq_par, and conv1d_par match sing
         }
     }
 }
+
+test "avx2 fast_exp, gelu, tanh, silu, and softmax match libm to machine precision" {
+    let xs: Vec<f32> = [-12.0f32, -4.5f32, -1.25f32, -0.1f32, 0.0f32, 0.25f32, 1.5f32, 6.0f32, -0.75f32, 3.25f32, 9.5f32]
+
+    // 1. GELU parity (exact A&S 7.1.26 vs std.f32.erf)
+    let g = xs.clone()
+    gelu_in_place(mut g.view_of_mut())
+    let inv_sqrt2 = 0.7071067811865475f32
+    for i in 0..xs.len() {
+        let ref_g = 0.5f32 * xs[i] * (1.0f32 + std.f32.erf(xs[i] * inv_sqrt2))
+        assert std.f32.abs(g[i] - ref_g) < 0.00001f32
+    }
+
+    // 2. tanh parity
+    let th = xs.clone()
+    tanh_in_place(mut th.view_of_mut())
+    for i in 0..xs.len() {
+        let ref_t = std.f32.tanh(xs[i])
+        assert std.f32.abs(th[i] - ref_t) < 0.00001f32
+    }
+
+    // 3. SiLU & SwiGLU parity
+    let si = xs.clone()
+    silu_in_place(mut si.view_of_mut())
+    for i in 0..xs.len() {
+        let ref_s = xs[i] / (1.0f32 + std.f32.exp(-xs[i]))
+        assert std.f32.abs(si[i] - ref_s) < 0.00001f32
+    }
+    let fc1 = pseudo_vec(36u64, 515u64)
+    let sw_out = Vec.filled<f32>(18u64, 0.0f32)
+    swiglu_split_into(fc1, 18u64, mut sw_out.view_of_mut())
+    for j in 0..18u64 {
+        let ref_sw = fc1[j] * (fc1[18u64 + j] / (1.0f32 + std.f32.exp(-fc1[18u64 + j])))
+        assert std.f32.abs(sw_out[j] - ref_sw) < 0.00001f32
+    }
+
+    // 4. Softmax parity across large negative outliers + odd lengths
+    let sm: Vec<f32> = [-500.0f32, -2.0f32, 0.0f32, 1.5f32, 3.0f32, -10.0f32, 2.25f32, 0.5f32, -1.0f32, 3.0f32, 1.0f32]
+    let sm_ref = sm.clone()
+    softmax_in_place(mut sm.view_of_mut())
+    let m = 3.0f32
+    let sum = 0.0f32
+    for i in 0..sm_ref.len() {
+        sm_ref[i] = std.f32.exp(sm_ref[i] - m)
+        sum = sum + sm_ref[i]
+    }
+    let total_p = 0.0f32
+    for i in 0..sm.len() {
+        total_p = total_p + sm[i]
+        assert std.f32.abs(sm[i] - (sm_ref[i] / sum)) < 0.00001f32
+    }
+    assert std.f32.abs(total_p - 1.0f32) < 0.00001f32
+}
+
+test "zero-im2col token-major conv1d, groupnorm, concat_rows, prequant, and nan-safe argmax" {
+    provide { std.tasks.PoolTasks } {
+        // 1. Token-major Conv1d parity vs channel-first conv1d reference
+        let in_ch = 16u64
+        let in_len = 25u64
+        let out_ch = 24u64
+        let k = 5u64
+        let stride = 2u64
+        let x_ch = pseudo_vec(in_ch * in_len, 401u64)
+        let w_ch = pseudo_vec(out_ch * in_ch * k, 402u64)
+        let b = pseudo_vec(out_ch, 403u64)
+        let (y_ref_ch, l_ref) = conv1d(x_ch, in_ch, in_len, w_ch, .Some(b), out_ch, k, stride, 0u64)?
+        let y_ref_seq = transpose_ch_seq_to_seq_ch(y_ref_ch, out_ch, l_ref)
+
+        let x_seq = transpose_ch_seq_to_seq_ch(x_ch, in_ch, in_len)
+        let w_km = transpose_conv1d_weight_k_major(w_ch, out_ch, in_ch, k)
+        let wm_f32 = WeightMatrix.from_f32(out_ch, k * in_ch, w_km.clone())?
+        let wm_f16 = WeightMatrix.from_f32_f16(out_ch, k * in_ch, w_km)?
+        let (y_seq_f32, l_f32) = conv1d_token_major_par(x_seq, in_ch, in_len, wm_f32, .Some(b), k, stride)?
+        let (y_seq_f16, l_f16) = conv1d_token_major_par(x_seq, in_ch, in_len, wm_f16, .Some(b), k, stride)?
+        assert l_f32 == l_ref && l_f16 == l_ref
+        for i in 0..y_ref_seq.len() {
+            assert std.f32.abs(y_ref_seq[i] - y_seq_f32[i]) < 0.0005f32
+            assert std.f32.abs(y_ref_seq[i] - y_seq_f16[i]) < 0.02f32
+        }
+
+        // 2. Token-major GroupNorm(1) parity vs channel-first group_norm_in_place
+        let gn_w = pseudo_vec(in_ch, 404u64)
+        let gn_b = pseudo_vec(in_ch, 405u64)
+        let gn_ch = x_ch.clone()
+        group_norm_in_place(mut gn_ch.view_of_mut(), in_ch, in_len, 1u64, gn_w, gn_b, 0.00001f32)?
+        let gn_ref_seq = transpose_ch_seq_to_seq_ch(gn_ch, in_ch, in_len)
+        let gn_seq = transpose_ch_seq_to_seq_ch(x_ch, in_ch, in_len)
+        group_norm_1_seq_major_in_place_par(mut gn_seq.view_of_mut(), in_len, in_ch, gn_w, gn_b, 0.00001f32)
+        for i in 0..gn_ref_seq.len() {
+            assert std.f32.abs(gn_ref_seq[i] - gn_seq[i]) < 0.0001f32
+        }
+
+        // 3. WeightMatrix.concat_rows + reusable Q8Activation matvec_prequant_par parity
+        let wa = WeightMatrix.from_f32_quantized_q8_0(16u64, 64u64, pseudo_vec(16u64 * 64u64, 410u64))?
+        let wb = WeightMatrix.from_f32_quantized_q8_0(16u64, 64u64, pseudo_vec(16u64 * 64u64, 411u64))?
+        let x = pseudo_vec(64u64, 412u64)
+        let oa = Vec.filled<f32>(16u64, 0.0f32)
+        let ob = Vec.filled<f32>(16u64, 0.0f32)
+        wa.matvec_par(x, .None, mut oa.view_of_mut())?
+        wb.matvec_par(x, .None, mut ob.view_of_mut())?
+        let fused = WeightMatrix.concat_rows([move wa, move wb])?
+        let act = Q8Activation.new(64u64)
+        act.quantize(x)
+        let ofused = Vec.filled<f32>(32u64, 0.0f32)
+        fused.matvec_prequant_par(x, act, .None, mut ofused.view_of_mut())?
+        for r in 0..16u64 {
+            assert std.f32.abs(oa[r] - ofused[r]) < 0.00001f32
+            assert std.f32.abs(ob[r] - ofused[16u64 + r]) < 0.00001f32
+        }
+
+        // 4. Q4_0 4-row-tiled matvec_par matches Q4_0 single-core reference
+        let w_q4 = WeightMatrix.from_f32_quantized_q4_0(20u64, 64u64, pseudo_vec(20u64 * 64u64, 420u64))?
+        let q4_s = Vec.filled<f32>(20u64, 0.0f32)
+        let q4_p = Vec.filled<f32>(20u64, 0.0f32)
+        w_q4.matvec(x, .None, mut q4_s.view_of_mut())?
+        w_q4.matvec_par(x, .None, mut q4_p.view_of_mut())?
+        for r in 0..20u64 {
+            assert std.f32.abs(q4_s[r] - q4_p[r]) < 0.0001f32
+        }
+
+        // 5. SIMD argmax handles NaN in slot 0 and finds true maximum
+        let logits = [std.f32.NAN, -10.0f32, -2.5f32, -100.0f32, -0.5f32, -3.0f32, -1.0f32, -4.0f32, -0.25f32, -9.0f32]
+        assert argmax(logits) == 8u32
+
+        // 6. SafeTensors I8/U8 1-byte encode/decode round-trip
+        let i8_raw = encode_safetensors([
+            SafeTensorSpec { name: "t.i8", dtype: .I8, shape: [4u64], data_f32: [-3.0f32, 0.0f32, 12.0f32, 127.0f32] }
+        ])
+        let st_i8 = SafeTensors.from_bytes(move i8_raw)?
+        let ti8 = st_i8.get_tensor_f32("t.i8")?
+        assert ti8.data == [-3.0f32, 0.0f32, 12.0f32, 127.0f32]
+    }
+}

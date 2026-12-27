@@ -82,27 +82,70 @@ pub fn map_input_event_to_hotkey(ev: InputEvent, ptt_code: u16) -> Option<voice_
     .None
 }
 
-/// Parse human-friendly hotkey names into Linux `evdev` key codes.
+/// Parse human-friendly hotkey names into Linux `evdev` key codes (supports F1..F12, modifiers, Super, Pause).
 pub fn key_name_to_code(name: str) -> Option<u16> {
-    let low = voice_core.ascii_lower(name.trim())
-    if low == "rightalt" || low == "ralt" || low == "altgr" { return .Some(KEY_RIGHTALT) }
-    if low == "rightctrl" || low == "rctrl" { return .Some(KEY_RIGHTCTRL) }
-    if low == "capslock" || low == "caps" { return .Some(KEY_CAPSLOCK) }
-    if low == "f8" { return .Some(KEY_F8) }
-    if low == "space" { return .Some(KEY_SPACE) }
-    if low == "esc" || low == "escape" { return .Some(KEY_ESC) }
-    .None
+    match voice_core.ascii_lower(name.trim()) {
+        "rightalt" => .Some(KEY_RIGHTALT)
+        "ralt" => .Some(KEY_RIGHTALT)
+        "altgr" => .Some(KEY_RIGHTALT)
+        "leftalt" => .Some(56u16)
+        "lalt" => .Some(56u16)
+        "rightctrl" => .Some(KEY_RIGHTCTRL)
+        "rctrl" => .Some(KEY_RIGHTCTRL)
+        "leftctrl" => .Some(29u16)
+        "lctrl" => .Some(29u16)
+        "capslock" => .Some(KEY_CAPSLOCK)
+        "caps" => .Some(KEY_CAPSLOCK)
+        "space" => .Some(KEY_SPACE)
+        "esc" => .Some(KEY_ESC)
+        "escape" => .Some(KEY_ESC)
+        "f1" => .Some(59u16)
+        "f2" => .Some(60u16)
+        "f3" => .Some(61u16)
+        "f4" => .Some(62u16)
+        "f5" => .Some(63u16)
+        "f6" => .Some(64u16)
+        "f7" => .Some(65u16)
+        "f8" => .Some(KEY_F8)
+        "f9" => .Some(67u16)
+        "f10" => .Some(68u16)
+        "f11" => .Some(87u16)
+        "f12" => .Some(88u16)
+        "pause" => .Some(119u16)
+        "super" => .Some(125u16)
+        "leftmeta" => .Some(125u16)
+        "rightmeta" => .Some(126u16)
+        _ => .None
+    }
 }
 
 /// Format a Linux `evdev` key code into a readable label.
 pub fn key_code_to_name(code: u16) -> str {
-    if code == KEY_RIGHTALT { return "RightAlt" }
-    if code == KEY_RIGHTCTRL { return "RightCtrl" }
-    if code == KEY_CAPSLOCK { return "CapsLock" }
-    if code == KEY_F8 { return "F8" }
-    if code == KEY_SPACE { return "Space" }
-    if code == KEY_ESC { return "Esc" }
-    "Key($code)"
+    match code {
+        100u16 => "RightAlt"
+        56u16 => "LeftAlt"
+        97u16 => "RightCtrl"
+        29u16 => "LeftCtrl"
+        58u16 => "CapsLock"
+        57u16 => "Space"
+        1u16 => "Esc"
+        59u16 => "F1"
+        60u16 => "F2"
+        61u16 => "F3"
+        62u16 => "F4"
+        63u16 => "F5"
+        64u16 => "F6"
+        65u16 => "F7"
+        66u16 => "F8"
+        67u16 => "F9"
+        68u16 => "F10"
+        87u16 => "F11"
+        88u16 => "F12"
+        119u16 => "Pause"
+        125u16 => "Super"
+        126u16 => "RightMeta"
+        _ => "Key($code)"
+    }
 }
 
 /// Discover Linux keyboard evdev paths under `/dev/input/by-path/*-event-kbd`.

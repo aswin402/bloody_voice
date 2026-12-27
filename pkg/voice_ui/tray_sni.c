@@ -129,7 +129,7 @@ static void render_tray_icon(void) {
 
     cairo_surface_flush(surf);
 
-    // Convert Cairo host-endian premultiplied ARGB32 -> SNI network-byte-order (big-endian) ARGB32.
+    // Convert Cairo host-endian premultiplied ARGB32 -> SNI network-byte-order straight (non-premultiplied) ARGB32.
     const uint8_t *src = cairo_image_surface_get_data(surf);
     int stride = cairo_image_surface_get_stride(surf);
     for (int y = 0; y < ICON_SIZE; y++) {
@@ -137,10 +137,19 @@ static void render_tray_icon(void) {
         uint8_t *dst = g_tray.icon_argb + (y * ICON_SIZE * 4);
         for (int x = 0; x < ICON_SIZE; x++) {
             uint32_t px = row[x];
-            dst[x * 4 + 0] = (uint8_t)((px >> 24) & 0xFF); // A
-            dst[x * 4 + 1] = (uint8_t)((px >> 16) & 0xFF); // R
-            dst[x * 4 + 2] = (uint8_t)((px >>  8) & 0xFF); // G
-            dst[x * 4 + 3] = (uint8_t)( px        & 0xFF); // B
+            uint32_t a = (px >> 24) & 0xFF;
+            uint32_t r = (px >> 16) & 0xFF;
+            uint32_t g = (px >>  8) & 0xFF;
+            uint32_t b =  px        & 0xFF;
+            if (a > 0 && a < 255) {
+                r = (r * 255u + (a >> 1)) / a; if (r > 255u) r = 255u;
+                g = (g * 255u + (a >> 1)) / a; if (g > 255u) g = 255u;
+                b = (b * 255u + (a >> 1)) / a; if (b > 255u) b = 255u;
+            }
+            dst[x * 4 + 0] = (uint8_t)a;
+            dst[x * 4 + 1] = (uint8_t)r;
+            dst[x * 4 + 2] = (uint8_t)g;
+            dst[x * 4 + 3] = (uint8_t)b;
         }
     }
 
@@ -593,6 +602,9 @@ int32_t bv_tray_open(void) {
     g_tray.sni_node = g_dbus_node_info_new_for_xml(SNI_XML, NULL);
     g_tray.menu_node = g_dbus_node_info_new_for_xml(MENU_XML, NULL);
     if (!g_tray.sni_node || !g_tray.menu_node) {
+        if (g_tray.sni_node) { g_dbus_node_info_unref(g_tray.sni_node); g_tray.sni_node = NULL; }
+        if (g_tray.menu_node) { g_dbus_node_info_unref(g_tray.menu_node); g_tray.menu_node = NULL; }
+        g_object_unref(g_tray.bus); g_tray.bus = NULL;
         return -1;
     }
 
@@ -606,6 +618,11 @@ int32_t bv_tray_open(void) {
         g_tray.bus, MENU_PATH, g_tray.menu_node->interfaces[0], &menu_vtable, NULL, NULL, NULL
     );
     if (g_tray.sni_reg_id == 0 || g_tray.menu_reg_id == 0) {
+        if (g_tray.sni_reg_id) { g_dbus_connection_unregister_object(g_tray.bus, g_tray.sni_reg_id); g_tray.sni_reg_id = 0; }
+        if (g_tray.menu_reg_id) { g_dbus_connection_unregister_object(g_tray.bus, g_tray.menu_reg_id); g_tray.menu_reg_id = 0; }
+        g_dbus_node_info_unref(g_tray.sni_node); g_tray.sni_node = NULL;
+        g_dbus_node_info_unref(g_tray.menu_node); g_tray.menu_node = NULL;
+        g_object_unref(g_tray.bus); g_tray.bus = NULL;
         return -1;
     }
 

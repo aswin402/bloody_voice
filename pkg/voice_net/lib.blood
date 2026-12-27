@@ -21,6 +21,10 @@ pub service HttpTransport {
     fn post_multipart_wav(url: str, auth_header: str, file_field: str, filename: str, wav_bytes: [u8], fields: [FormField], timeout_ms: u64) -> HttpResponse fails { voice_core.VoiceError }
 }
 
+priv fn sanitize_disp_param(s: str) -> str {
+    s.replace("\\", "_").replace("\"", "_").replace("\r", "").replace("\n", "")
+}
+
 /// Pure-Blood RFC 7578 multipart/form-data body encoder for uploading WAV audio to ASR endpoints.
 pub fn build_multipart_wav(
     boundary: str,
@@ -34,7 +38,7 @@ pub fn build_multipart_wav(
         out.push_str("--")
         out.push_str(boundary)
         out.push_str("\r\nContent-Disposition: form-data; name=\"")
-        out.push_str(f.name)
+        out.push_str(sanitize_disp_param(f.name))
         out.push_str("\"\r\n\r\n")
         out.push_str(f.value)
         out.push_str("\r\n")
@@ -42,9 +46,9 @@ pub fn build_multipart_wav(
     out.push_str("--")
     out.push_str(boundary)
     out.push_str("\r\nContent-Disposition: form-data; name=\"")
-    out.push_str(file_field)
+    out.push_str(sanitize_disp_param(file_field))
     out.push_str("\"; filename=\"")
-    out.push_str(filename)
+    out.push_str(sanitize_disp_param(filename))
     out.push_str("\"\r\nContent-Type: audio/wav\r\n\r\n")
     out.push_bytes(wav_bytes)
     out.push_str("\r\n--")
@@ -73,7 +77,24 @@ pub fn parse_http1_response(raw: [u8]) -> HttpResponse fails { voice_core.VoiceE
     let status_u64 = std.num.parse_u64(parts[1]) catch {
         _ => fail .ParseError { detail: "invalid HTTP status code" }
     }
-    let is_chunked = voice_core.ascii_lower(header_str).contains("transfer-encoding: chunked")
+    let is_chunked = false
+    for li in 1..lines.len() {
+        let line = lines[li]
+        if (try line.find(":")).ok() is .Some(colon) {
+            let lb: [u8] = line
+            let kb = std.bytes.Bytes.with_capacity(colon)
+            kb.push_bytes(lb[0..colon])
+            let key = voice_core.ascii_lower((std.bytes.Bytes.into_str(move kb) ?? "").trim())
+            if key == "transfer-encoding" {
+                let vb = std.bytes.Bytes.with_capacity(lb.len() - colon - 1u64)
+                vb.push_bytes(lb[(colon + 1u64)..lb.len()])
+                let val = voice_core.ascii_lower(std.bytes.Bytes.into_str(move vb) ?? "")
+                if val.contains("chunked") {
+                    is_chunked = true
+                }
+            }
+        }
+    }
     let body_raw = raw[(sep + 4u64)..raw.len()]
     let body_bytes = if is_chunked {
         decode_chunked_body(body_raw)?
@@ -104,19 +125,22 @@ priv fn decode_chunked_body(raw: [u8]) -> Vec<u8> fails { voice_core.VoiceError 
         if chunk_len == 0u64 {
             break
         }
-        if pos + chunk_len > raw.len() {
+        if chunk_len > raw.len() - pos {
             fail .ParseError { detail: "truncated HTTP chunk" }
         }
         out.push_bytes(raw[pos..(pos + chunk_len)])
-        pos = pos + chunk_len + 2u64
+        pos = pos + chunk_len
+        if pos + 2u64 <= raw.len() && raw[pos] == '\r' && raw[pos + 1u64] == '\n' {
+            pos = pos + 2u64
+        }
     }
     std.bytes.Bytes.into_vec(move out)
 }
 
 priv fn parse_hex_u64(s: str) -> u64 fails { voice_core.VoiceError } {
     let b: [u8] = s
-    if b.len() == 0u64 {
-        fail .ParseError { detail: "empty hex chunk size" }
+    if b.len() == 0u64 || b.len() > 16u64 {
+        fail .ParseError { detail: "invalid hex chunk size" }
     }
     let acc = 0u64
     for i in 0..b.len() {
@@ -170,7 +194,8 @@ pub fn post_json_localhost(port: u16, path: str, auth_header: str, json_body: st
     }
 
     let resp_buf = std.bytes.Bytes.with_capacity(4096u64)
-    while true {
+    let max_resp_bytes = 16u64 * 1024u64 * 1024u64
+    while resp_buf.len() < max_resp_bytes {
         let got = std.sys.Net.recv_upto(fd, mut resp_buf, 8192u64) catch {
             e => fail .NetworkFailed { detail: "localhost recv failed: $e" }
         }
@@ -248,8 +273,20 @@ priv fn run_curl_post(
     }
 
     let marker = "\n__BV_HTTP_STATUS__:"
-    let idx = try { output.stdout.find(marker)? } catch {
-        _ => fail .NetworkFailed { detail: "curl failed: ${output.stderr.trim()}" }
+    // Search for the LAST occurrence of the status trailer so response bodies mentioning the token cannot break parsing.
+    let last_idx: Option<u64> = .None
+    let search_from = 0u64
+    while search_from < output.stdout.len() {
+        let hit = (try output.stdout.find_from(marker, search_from)).ok()
+        if hit is .Some(pos) {
+            last_idx = .Some(pos)
+            search_from = pos + 1u64
+        } else {
+            break
+        }
+    }
+    let .Some(idx) = last_idx else {
+        fail .NetworkFailed { detail: "curl failed: ${output.stderr.trim()}" }
     }
     let body_b: [u8] = output.stdout
     let body_out = std.bytes.Bytes.with_capacity(idx)
@@ -286,7 +323,8 @@ pub layer HttpTransport.Curl: HttpTransport needs { std.sys.Process, std.sys.Fs,
         fields: [FormField],
         timeout_ms: u64,
     ) -> HttpResponse fails { voice_core.VoiceError } {
-        let boundary = "----BloodyVoiceBoundary9f3a7c"
+        let nonce = std.sys.Clock.now()
+        let boundary = "----BloodyVoiceBoundary${nonce}"
         let body = build_multipart_wav(boundary, file_field, filename, wav_bytes, fields)
         let ct = "multipart/form-data; boundary=$boundary"
         run_curl_post(url, auth_header, ct, body, timeout_ms)?

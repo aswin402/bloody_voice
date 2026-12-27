@@ -1,14 +1,18 @@
 namespace voice_asr
 
-/// Configuration for Moonshine v2-style sliding-window real-time draft -> clean commit streaming.
+/// Configuration for bounded rolling-window LocalAgreement-2 streaming with Moonshine.
 @derive(Copy, Show)
 pub struct StreamConfig {
     /// Emit a fresh interim draft preview after this many new 16 kHz samples (default 0.5 s = 8000).
     pub draft_step_samples: u64 = 8000u64
     /// Minimum audio length required before running the first draft pass (default 0.3 s = 4800).
     pub min_audio_samples: u64 = 4800u64
-    /// Sliding-window attention radius in encoder frames (O(N * W) bounded draft latency).
-    pub encoder_window_radius: u64 = 32u64
+    /// Rolling audio window cap in samples (default 12 s = 192000) to bound compute to O(T) instead of O(T^2)!
+    pub max_window_samples: u64 = 192000u64
+    /// Tail audio overlap retained across window slides (default 1.5 s = 24000) so boundary words never split.
+    pub overlap_samples: u64 = 24000u64
+    /// Encoder attention window radius (0 = full bidirectional attention for Moonshine v1 accuracy & speed!).
+    pub encoder_window_radius: u64 = 0u64
 }
 
 pub fn StreamConfig.default() -> StreamConfig {
@@ -23,12 +27,71 @@ pub enum StreamUpdate {
     Final { text: str, audio_ms: u64 }
 }
 
-/// Incremental acoustic buffer driving two-stage Draft -> Clean Commit streaming with Moonshine.
+/// Compute the longest common word prefix length between two hypotheses (LocalAgreement-2 stabilization!).
+pub fn word_lcp_len(prev_words: [str], cur_words: [str]) -> u64 {
+    let lim = std.num.min(prev_words.len(), cur_words.len())
+    let k = 0u64
+    while k < lim {
+        let a = voice_core.ascii_lower(voice_core.strip_outer_punct(prev_words[k]))
+        let b = voice_core.ascii_lower(voice_core.strip_outer_punct(cur_words[k]))
+        if a != b {
+            break
+        }
+        k += 1u64
+    }
+    k
+}
+
+/// Merge newly transcribed window words onto `committed` by finding the longest suffix-prefix word overlap
+/// (prevents duplicate words across sliding window boundaries!).
+pub fn merge_overlap_words(move committed: Vec<str>, new_words: [str]) -> Vec<str> {
+    let out = move committed
+    if new_words.len() == 0u64 {
+        return out
+    }
+    if out.len() == 0u64 {
+        for w in new_words {
+            out.push(w.clone())
+        }
+        return out
+    }
+    let max_ov = std.num.min(8u64, std.num.min(out.len(), new_words.len()))
+    let best_ov = 0u64
+    let k = max_ov
+    while k >= 1u64 {
+        let c_start = out.len() - k
+        let ok = for j in 0..k {
+            let a = voice_core.ascii_lower(voice_core.strip_outer_punct(out[c_start + j]))
+            let b = voice_core.ascii_lower(voice_core.strip_outer_punct(new_words[j]))
+            if a != b {
+                break false
+            }
+        } else {
+            true
+        }
+        if ok {
+            best_ov = k
+            break
+        }
+        k -= 1u64
+    }
+    for i in best_ov..new_words.len() {
+        out.push(new_words[i].clone())
+    }
+    out
+}
+
+/// Incremental bounded-window LocalAgreement-2 streaming transcriber for Moonshine.
+/// Keeps O(1) bounded active audio window, stabilizes agreed prefixes across consecutive passes,
+/// and deduplicates sliding-window overlap cleanly.
 pub struct StreamingTranscriber {
     pub config: StreamConfig
     priv samples: Vec<f32> = []
+    priv total_samples: u64 = 0u64
     priv samples_since_draft: u64 = 0u64
-    priv last_draft: str = ""
+    priv committed_words: Vec<str> = []
+    priv prev_window_words: Vec<str> = []
+    priv agreed_prefix_count: u64 = 0u64
 }
 
 pub fn StreamingTranscriber.new(config: StreamConfig) -> StreamingTranscriber {
@@ -37,15 +100,34 @@ pub fn StreamingTranscriber.new(config: StreamConfig) -> StreamingTranscriber {
 
 pub fn StreamingTranscriber.reset(mut s: StreamingTranscriber) {
     s.samples.clear()
+    s.total_samples = 0u64
     s.samples_since_draft = 0u64
-    s.last_draft = ""
+    s.committed_words.clear()
+    s.prev_window_words.clear()
+    s.agreed_prefix_count = 0u64
 }
 
 pub fn StreamingTranscriber.audio_ms(s: StreamingTranscriber) -> u64 {
-    (s.samples.len() * 1000u64) / voice_dsp.TARGET_SAMPLE_RATE.to_u64()
+    (s.total_samples * 1000u64) / voice_dsp.TARGET_SAMPLE_RATE.to_u64()
 }
 
-/// Append a new 16 kHz PCM chunk; emits `.Draft` whenever `draft_step_samples` of speech accumulates.
+/// Current confirmed stable text committed by LocalAgreement-2.
+pub fn StreamingTranscriber.committed_text(s: StreamingTranscriber) -> str {
+    std.text.join(s.committed_words, " ")
+}
+
+priv fn transcribe_window(model: MoonshineModel, audio: [f32], window_radius: u64) -> str needs { std.tasks.Tasks } fails { voice_tensor.TensorError } {
+    if audio.len() < model.config.min_audio_samples() {
+        return ""
+    }
+    let (enc_out, enc_len) = model.encode_with_window(audio, window_radius)?
+    let secs = std.num.max(1u64, (audio.len() + 15999u64) / 16000u64)
+    let max_toks = std.num.min(model.config.max_position_embeddings, secs * 10u64 + 12u64)
+    let ids = model.decode_greedy(enc_out, enc_len, max_toks)?
+    model.tokenizer.decode(ids, true).trim()
+}
+
+/// Append a new 16 kHz PCM chunk; emits stabilized `.Draft` using LocalAgreement-2 and bounded rolling windows.
 pub fn StreamingTranscriber.push_audio(
     mut s: StreamingTranscriber,
     chunk_16k: [f32],
@@ -54,34 +136,63 @@ pub fn StreamingTranscriber.push_audio(
     for x in chunk_16k {
         s.samples.push(x)
     }
+    s.total_samples += chunk_16k.len()
     s.samples_since_draft += chunk_16k.len()
-    if s.samples.len() < s.config.min_audio_samples || s.samples_since_draft < s.config.draft_step_samples {
+
+    let need_min = std.num.max(s.config.min_audio_samples, model.config.min_audio_samples())
+    if s.samples.len() < need_min || s.samples_since_draft < s.config.draft_step_samples {
         return .None
     }
-    s.samples_since_draft = 0u64
-    if s.samples.len() < model.config.conv1_kernel {
-        return .None
+    s.samples_since_draft = s.samples_since_draft % s.config.draft_step_samples
+
+    let win_text = transcribe_window(model, s.samples, s.config.encoder_window_radius)?
+    let cur_words = voice_core.split_words(win_text)
+
+    // LocalAgreement-2: lock in the longest common prefix agreed across consecutive hypotheses.
+    let lcp = word_lcp_len(s.prev_window_words, cur_words)
+    if lcp > s.agreed_prefix_count {
+        s.agreed_prefix_count = lcp
     }
-    let (enc_out, enc_len) = model.encode_with_window(s.samples, s.config.encoder_window_radius)?
-    let secs = std.num.max(1u64, (s.samples.len() + 15999u64) / 16000u64)
-    let max_toks = std.num.min(model.config.max_position_embeddings, secs * 6u64 + 4u64)
-    let ids = model.decode_greedy(enc_out, enc_len, max_toks)?
-    let text = model.tokenizer.decode(ids, true).trim()
-    s.last_draft = text.clone()
-    .Draft { text, audio_ms: s.audio_ms() }
+    s.prev_window_words = cur_words.clone()
+
+    // Slide the active audio window once it exceeds `max_window_samples` (keeps compute O(1) bounded!).
+    let combined = merge_overlap_words(move s.committed_words.clone(), cur_words)
+    if s.samples.len() >= s.config.max_window_samples {
+        let keep_n = std.num.min(s.config.overlap_samples, s.samples.len() / 2u64)
+        let commit_n = if cur_words.len() > 2u64 { cur_words.len() - 2u64 } else { cur_words.len() }
+        let to_commit: Vec<str> = []
+        for i in 0..commit_n {
+            to_commit.push(cur_words[i].clone())
+        }
+        let prev_c = std.mem.take(mut s.committed_words)
+        s.committed_words = merge_overlap_words(move prev_c, to_commit)
+        let tail = Vec.with_capacity<f32>(keep_n)
+        let start = s.samples.len() - keep_n
+        for i in start..s.samples.len() {
+            tail.push(s.samples[i])
+        }
+        s.samples = move tail
+        s.prev_window_words.clear()
+        s.agreed_prefix_count = 0u64
+    }
+
+    .Draft { text: std.text.join(combined, " "), audio_ms: s.audio_ms() }
 }
 
-/// Run the full-context final transcription pass across the complete utterance and reset the buffer.
+/// Run the full-context final transcription pass on the remaining tail window, merge cleanly, and reset.
 pub fn StreamingTranscriber.finish(
     mut s: StreamingTranscriber,
     model: MoonshineModel,
 ) -> StreamUpdate needs { std.tasks.Tasks } fails { voice_tensor.TensorError } {
     let audio_ms = s.audio_ms()
-    if s.samples.len() < model.config.conv1_kernel {
-        s.reset()
-        return .Final { text: "", audio_ms }
+    let tail_text = if s.samples.len() >= model.config.min_audio_samples() {
+        model.transcribe(s.samples)?
+    } else {
+        ""
     }
-    let text = model.transcribe(s.samples)?
+    let tail_words = voice_core.split_words(tail_text)
+    let merged = merge_overlap_words(move s.committed_words.clone(), tail_words)
+    let text = std.text.join(merged, " ")
     s.reset()
     .Final { text, audio_ms }
 }

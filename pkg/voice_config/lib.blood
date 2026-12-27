@@ -148,22 +148,27 @@ pub fn models_root_dir() -> str needs { std.sys.Env } {
     std.path.join(config_dir(), "models")
 }
 
-/// Extract a short human-readable model label from a directory path (e.g. `moonshine-tiny`).
+/// Extract a short human-readable model label from a POSIX or Windows directory path (e.g. `moonshine-tiny`).
 pub fn model_dir_basename(dir: str) -> str {
     let cleaned = dir.trim()
     if cleaned.is_empty() {
         return ""
     }
-    let parts = cleaned.split("/")
-    let i = parts.len()
-    while i > 0u64 {
-        i -= 1u64
-        let seg = parts[i].trim()
-        if !seg.is_empty() {
-            return seg
-        }
+    let b: [u8] = cleaned
+    let end = b.len()
+    while end > 0u64 && (b[end - 1u64] == '/' || b[end - 1u64] == '\\') {
+        end -= 1u64
     }
-    cleaned
+    if end == 0u64 {
+        return cleaned
+    }
+    let start = end
+    while start > 0u64 && b[start - 1u64] != '/' && b[start - 1u64] != '\\' {
+        start -= 1u64
+    }
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    out.push_bytes(b[start..end])
+    std.bytes.Bytes.into_str(move out) ?? cleaned
 }
 
 /// List all installed local model subdirectories under `<config_dir>/models` sorted by name.
@@ -204,7 +209,7 @@ pub fn resolve_model_target(name_or_path: str) -> str needs { std.sys.Env, std.s
     if (std.sys.Fs.exists(in_root) ?? false) {
         return in_root
     }
-    if trimmed.contains("/") {
+    if trimmed.contains("/") || trimmed.contains("\\") {
         return std.path.normalize(trimmed)
     }
     in_root
@@ -241,7 +246,7 @@ pub fn load_config_at(path: str) -> Config needs { std.sys.Fs } fails { std.sys.
     std.json.decode<Config>(text)?
 }
 
-/// Save `config` pretty-formatted to `path`, creating parent directories automatically.
+/// Save `config` pretty-formatted atomically to `path`, creating parent directories automatically.
 pub fn save_config_at(path: str, config: Config) needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
     if (try std.path.parent(path)).ok() is .Some(parent) {
         if !parent.is_empty() && !std.sys.Fs.exists(parent)? {
@@ -250,24 +255,19 @@ pub fn save_config_at(path: str, config: Config) needs { std.sys.Fs } fails { st
     }
     let raw = std.json.encode<Config>(config)
     let pretty = std.json.format_pretty(raw)?
-    std.sys.write_text(path, "$pretty\n")?
+    let out = "$pretty\n"
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(out))?
 }
 
 /// Resolve an API key from standard environment variables without logging secrets.
 pub fn resolve_api_key(provider: str) -> Option<str> needs { std.sys.Env } {
-    let low = voice_core.ascii_lower(provider.trim())
-    let env_name = if low == "groq" {
-        "GROQ_API_KEY"
-    } else if low == "deepgram" {
-        "DEEPGRAM_API_KEY"
-    } else if low == "openai" {
-        "OPENAI_API_KEY"
-    } else if low == "cerebras" {
-        "CEREBRAS_API_KEY"
-    } else if low == "fireworks" {
-        "FIREWORKS_API_KEY"
-    } else {
-        return .None
+    let env_name = match voice_core.ascii_lower(provider.trim()) {
+        "groq" => "GROQ_API_KEY"
+        "deepgram" => "DEEPGRAM_API_KEY"
+        "openai" => "OPENAI_API_KEY"
+        "cerebras" => "CEREBRAS_API_KEY"
+        "fireworks" => "FIREWORKS_API_KEY"
+        _ => return .None
     }
     if std.sys.Env.var(env_name) is .Some(v) && !v.trim().is_empty() {
         return .Some(v.trim())
@@ -301,27 +301,17 @@ pub struct UsageStats {
     pub seconds_saved: u64 = 0u64
 }
 
-/// Append one dictation entry to the local JSONL history file.
+/// Append one dictation entry to the local JSONL history file in O(1) via `OpenHow.Append`.
 pub fn append_history_at(path: str, entry: HistoryEntry) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     if (try std.path.parent(path)).ok() is .Some(parent) {
         if !parent.is_empty() && !std.sys.Fs.exists(parent)? {
             std.sys.Fs.make_dir_all(parent)?
         }
     }
-    let existing = if std.sys.Fs.exists(path)? {
-        std.sys.Fs.read_text(path)?
-    } else {
-        ""
-    }
-    let line = std.json.encode<HistoryEntry>(entry)
-    let combined = if existing.is_empty() {
-        "$line\n"
-    } else if existing.ends_with("\n") {
-        "${existing}${line}\n"
-    } else {
-        "${existing}\n${line}\n"
-    }
-    std.sys.write_text(path, combined)?
+    let line = "${std.json.encode<HistoryEntry>(entry)}\n"
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str(line))?
 }
 
 /// Load all valid history entries from a local JSONL file.

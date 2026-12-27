@@ -506,11 +506,28 @@ priv fn transcribe_clean_chunk(
     } else {
         default_mode
     }
-    let ctx = voice_os.probe_context(info, ".", prelim_mode == .Command)
+    // Probe active app first, and ONLY walk workspace files when resolved_mode == .Code (eliminates 300-file disk crawl per chunk!).
+    let app_name = voice_os.detect_active_app(info)
     let resolved_mode = if !mode_override.is_empty() {
         prelim_mode
     } else {
-        voice_core.resolve_mode_for_app(ctx.app_name, cfg.profile_entries(), default_mode)
+        voice_core.resolve_mode_for_app(app_name, cfg.profile_entries(), default_mode)
+    }
+    let ws_files = if resolved_mode == .Code {
+        voice_os.scan_workspace_files(".", 4u32, 300u64)
+    } else {
+        []
+    }
+    let selected = if resolved_mode == .Command {
+        voice_os.read_clipboard(info) ?? ""
+    } else {
+        ""
+    }
+    let ctx = voice_core.AppContext {
+        app_name
+        window_title: ""
+        selected_text: selected
+        workspace_files: ws_files
     }
 
     let dict = cfg.dict_entries()
@@ -529,11 +546,10 @@ priv fn transcribe_clean_chunk(
     let (date_str, _ts_str) = voice_config.current_date_and_timestamp()
     let cleaner_low = voice_core.ascii_lower(cleaner_name.trim())
     let cleaned = if streaming_chunk && (cleaner_low.is_empty() || cleaner_low == "tier0" || cleaner_low == "local") {
-        let pre = voice_core.apply_dictionary(raw.trim(), dict)
         let tagged = if resolved_mode == .Code {
-            voice_core.tag_workspace_files(pre, ctx.workspace_files)
+            voice_core.tag_workspace_files(raw.trim(), ctx.workspace_files)
         } else {
-            pre
+            raw.trim()
         }
         let step = voice_core.tier0_clean_stream_chunk(tagged, capitalize_start)
         voice_core.apply_dictionary(step, dict)
@@ -787,6 +803,7 @@ pub fn run_ipc_daemon(
     let rec_timer = std.time.Timer.start()
     let preedit_timer = std.time.Timer.start()
     let bars = Vec.filled<u8>(7u64, 0u8)
+    let frame_scratch = Vec.with_capacity<f32>(voice_dsp.FRAME_SAMPLES_20MS)
     let spectrum = voice_dsp.SpectrumAnalyzer.new_512()
     let live_rms_level = 0u8
     let last_text = ""
@@ -794,24 +811,28 @@ pub fn run_ipc_daemon(
     let sessions = 0u64
     let phase = "idle"
     let done_timer = std.time.Timer.start()
+    let cached_asr_lbl = active_asr_label(cfg, warm_model.is_some())
+    let cached_cln_lbl = active_cleaner_label(cfg, warm_slm.is_some())
+    let cached_offline = warm_model.is_some() && (voice_core.ascii_lower(cfg.cleaner_provider) == "tier0" || voice_core.ascii_lower(cfg.cleaner_provider) == "slm" || voice_core.ascii_lower(cfg.cleaner_provider) == "local")
+    let quit_daemon = false
 
-    while true {
+    while !quit_daemon {
         // 0. Non-blockingly pump IBus engine callbacks, advance Portal auth, and auto-close idle ephemeral Portal.
         cursor.tick(info, recording)
 
-        // 1. Pump one 20ms frame from the warm mic stream (keeps hardware awake + computes live 7-band voice spectrum).
-        if warm_mic.pump_frame(20000000u64) is .Some(frame) {
+        // 1. Pump one 20ms frame into reusable `frame_scratch` (0 heap allocs/frame at 50 Hz!).
+        if warm_mic.pump_frame_into(20000000u64, mut frame_scratch) {
             let nf = vad.noise_floor()
             live_rms_level = voice_dsp.voice_level_0_100(warm_mic.last_rms, nf)
             if recording {
-                spectrum.analyze_7_into(frame, nf, mut bars.view_of_mut())
+                spectrum.analyze_7_into(frame_scratch, nf, mut bars.view_of_mut())
             } else {
                 for bi in 0..7u64 { bars[bi] = 0u8 }
             }
 
             if recording {
                 let is_realtime = voice_core.ascii_lower(cfg.dictation_style.trim()) == "realtime"
-                let ev = vad.process_frame(frame)
+                let ev = vad.process_frame(frame_scratch)
                 if is_realtime {
                     // Realtime Wispr-Flow-style streaming dictation with live IBus underlined pre-edit + atomic commits!
                     match ev {
@@ -826,7 +847,7 @@ pub fn run_ipc_daemon(
                                 if warm_mic.last_rms > chunk_peak_rms {
                                     chunk_peak_rms = warm_mic.last_rms
                                 }
-                                for s in frame { captured.push(s) }
+                                for s in frame_scratch { captured.push(s) }
                             }
                             speech_seen = true
                             voiced_frames += 1u32
@@ -834,7 +855,7 @@ pub fn run_ipc_daemon(
                         }
                         .SpeechEnd | .Silence => {
                             if voiced_frames > 0u32 {
-                                for s in frame { captured.push(s) }
+                                for s in frame_scratch { captured.push(s) }
                                 rt_silence_frames += 1u32
                             }
                         }
@@ -957,16 +978,16 @@ pub fn run_ipc_daemon(
                                 let pre = warm_mic.snapshot_pre_roll()
                                 for s in pre { captured.push(s) }
                             } else {
-                                for s in frame { captured.push(s) }
+                                for s in frame_scratch { captured.push(s) }
                             }
                             voiced_frames += 1u32
                         }
                         .Speaking => {
                             voiced_frames += 1u32
-                            for s in frame { captured.push(s) }
+                            for s in frame_scratch { captured.push(s) }
                         }
                         .SpeechEnd => {
-                            for s in frame { captured.push(s) }
+                            for s in frame_scratch { captured.push(s) }
                             if speech_seen && voiced_frames >= 5u32 {
                                 recording = false
                                 phase = "transcribing"
@@ -996,7 +1017,10 @@ pub fn run_ipc_daemon(
                             }
                         }
                         .Silence => {
-                            for s in frame { captured.push(s) }
+                            // Only append intra-speech pauses (never accumulate unbounded pre-speech silence!).
+                            if speech_seen {
+                                for s in frame_scratch { captured.push(s) }
+                            }
                         }
                     }
 
@@ -1033,7 +1057,7 @@ pub fn run_ipc_daemon(
                 }
             } else {
                 // Keep VAD ambient noise floor calibrated continuously while idle!
-                let _ = vad.process_frame(frame)
+                let _ = vad.process_frame(frame_scratch)
                 if phase == "done" && done_timer.elapsed_ms() >= 2000u64 {
                     phase = "idle"
                 }
@@ -1043,27 +1067,24 @@ pub fn run_ipc_daemon(
             break
         }
 
-        // 2. Non-blockingly handle any waiting IPC triggers (0 ms response!).
-        if voice_os.try_accept_ipc(listener) is .Some(client) {
+        // 2. Drain all waiting IPC triggers/HUD queries immediately (zero 20ms queueing delay!).
+        while !quit_daemon {
+            let .Some(client) = voice_os.try_accept_ipc(listener) else { break }
             let cmd_opt = voice_os.recv_ipc_command(client)
             match cmd_opt {
                 .Some(.Status) => {
-                    let lbl = active_asr_label(cfg, warm_model.is_some())
-                    let cln = active_cleaner_label(cfg, warm_slm.is_some())
                     let cur = cursor.backend_name(info)
-                    voice_os.reply_ipc(client, "ok phase=$phase style=${cfg.dictation_style} cursor=$cur warm_mic=true sessions=$sessions asr=$lbl cleaner=$cln")
+                    voice_os.reply_ipc(client, "ok phase=$phase style=${cfg.dictation_style} cursor=$cur warm_mic=true sessions=$sessions asr=$cached_asr_lbl cleaner=$cached_cln_lbl")
                     std.sys.Net.close_quiet(move client)
                 }
                 .Some(.HudState) => {
-                    let has_ms = warm_model.is_some()
-                    let is_off = has_ms && (voice_core.ascii_lower(cfg.cleaner_provider) == "tier0" || voice_core.ascii_lower(cfg.cleaner_provider) == "slm" || voice_core.ascii_lower(cfg.cleaner_provider) == "local")
                     let snap = DaemonHudSnapshot {
                         phase: phase.clone()
                         mode: if !active_mode_override.is_empty() { active_mode_override.clone() } else { cfg.default_mode.clone() }
                         dictation_style: cfg.dictation_style.clone()
-                        model: active_asr_label(cfg, has_ms)
-                        cleaner: active_cleaner_label(cfg, warm_slm.is_some())
-                        offline: is_off
+                        model: cached_asr_lbl.clone()
+                        cleaner: cached_cln_lbl.clone()
+                        offline: cached_offline
                         cursor_ready: cursor.is_ready(info)
                         cursor_backend: cursor.backend_name(info)
                         warm_mic: true
@@ -1086,6 +1107,7 @@ pub fn run_ipc_daemon(
                 .Some(.Quit) => {
                     voice_os.reply_ipc(client, "bye")
                     std.sys.Net.close_quiet(move client)
+                    quit_daemon = true
                     break
                 }
                 .Some(.Cancel) => {
@@ -1131,6 +1153,7 @@ pub fn run_ipc_daemon(
                     let next_slm_dir = voice_config.resolve_slm_dir(reloaded)
                     let asr_changed = next_asr_dir != loaded_asr_dir || reloaded.asr_provider != cfg.asr_provider || reloaded.quantize_q8 != loaded_q8
                     let slm_changed = next_slm_dir != loaded_slm_dir || reloaded.cleaner_provider != cfg.cleaner_provider || reloaded.quantize_q8 != loaded_q8
+                    let audio_mode_changed = reloaded.whisper_mode != cfg.whisper_mode || reloaded.think_mode != cfg.think_mode
                     cfg = move reloaded
                     if asr_changed {
                         warm_model = try_preload_moonshine(cfg)
@@ -1140,10 +1163,22 @@ pub fn run_ipc_daemon(
                         warm_slm = try_preload_slm(cfg)
                         loaded_slm_dir = move next_slm_dir
                     }
+                    if audio_mode_changed {
+                        warm_mic.set_whisper_mode(cfg.whisper_mode)
+                        let next_vad_cfg = if cfg.whisper_mode {
+                            voice_dsp.VadConfig.whisper_mode()
+                        } else if cfg.think_mode {
+                            voice_dsp.VadConfig.think_mode()
+                        } else {
+                            voice_dsp.VadConfig.default()
+                        }
+                        vad = voice_dsp.Vad.new(next_vad_cfg)
+                    }
                     loaded_q8 = cfg.quantize_q8
-                    let lbl = active_asr_label(cfg, warm_model.is_some())
-                    let cln = active_cleaner_label(cfg, warm_slm.is_some())
-                    voice_os.reply_ipc(client, "reloaded style=${cfg.dictation_style} cursor=${cursor.backend_name(info)} asr=$lbl cleaner=$cln")
+                    cached_asr_lbl = active_asr_label(cfg, warm_model.is_some())
+                    cached_cln_lbl = active_cleaner_label(cfg, warm_slm.is_some())
+                    cached_offline = warm_model.is_some() && (voice_core.ascii_lower(cfg.cleaner_provider) == "tier0" || voice_core.ascii_lower(cfg.cleaner_provider) == "slm" || voice_core.ascii_lower(cfg.cleaner_provider) == "local")
+                    voice_os.reply_ipc(client, "reloaded style=${cfg.dictation_style} cursor=${cursor.backend_name(info)} asr=$cached_asr_lbl cleaner=$cached_cln_lbl")
                     std.sys.Net.close_quiet(move client)
                 }
                 .Some(.Toggle) | .Some(.Start) | .Some(.Stop) | .Some(.Command) => {

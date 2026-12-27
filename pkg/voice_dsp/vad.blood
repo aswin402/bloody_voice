@@ -31,11 +31,12 @@ pub fn VadConfig.think_mode() -> VadConfig {
     }
 }
 
-/// Lower threshold for quiet offices / Whisper Mode.
+/// Lower threshold and relaxed ZCR for quiet offices / Whisper Mode (unvoiced airflow has higher ZCR).
 pub fn VadConfig.whisper_mode() -> VadConfig {
     VadConfig {
         min_rms: 0.005f32
         noise_multiplier: 2.0f32
+        max_zcr: 0.62f32
         ..VadConfig {}
     }
 }
@@ -75,6 +76,7 @@ pub fn Vad.noise_floor(v: Vad) -> f32 {
 }
 
 pub fn Vad.reset(mut v: Vad) {
+    v.noise_floor = std.f32.min(0.005f32, v.config.min_rms * 0.6f32)
     v.in_speech = false
     v.speech_streak = 0u32
     v.silence_streak = 0u32
@@ -107,9 +109,13 @@ pub fn Vad.process_frame(mut v: Vad, frame: [f32]) -> VadEvent {
             return .Silence
         } else {
             v.speech_streak = 0u32
-            // Slowly adapt noise floor downward or gently upward during silence.
-            v.noise_floor = v.noise_floor * 0.96f32 + rms * 0.04f32
-            v.noise_floor = std.f32.clamp(v.noise_floor, 0.001f32, 0.08f32)
+            // Slowly adapt noise floor downward, or gently upward ONLY on steady ambient noise (ignore impulsive spikes!).
+            if rms < v.noise_floor {
+                v.noise_floor = v.noise_floor * 0.94f32 + rms * 0.06f32
+            } else if rms <= v.noise_floor * 3.0f32 {
+                v.noise_floor = v.noise_floor * 0.98f32 + rms * 0.02f32
+            }
+            v.noise_floor = std.f32.clamp(v.noise_floor, 0.001f32, 0.05f32)
             return .Silence
         }
     }
@@ -142,16 +148,6 @@ priv fn frame_hf_ratio(frame: [f32], rms: f32) -> f32 {
     diff_rms / rms
 }
 
-priv fn soft_limit_sample(x: f32) -> f32 {
-    let ax = std.f32.abs(x)
-    if ax <= 0.85f32 {
-        return x
-    }
-    let excess = (ax - 0.85f32) / 0.15f32
-    let limited = 0.85f32 + 0.15f32 * std.f32.tanh(excess)
-    if x < 0.0f32 { -limited } else { limited }
-}
-
 /// Speech-presence gate, leading/trailing silence trimmer, and voiced-only RMS normalizer for ASR.
 /// Returns an empty `Vec` when `samples_16k` contains only silence, steady room noise, or a brief click
 /// so Moonshine/Whisper never hallucinates phantom words ("You", "Oh", "Daniel") on non-speech audio.
@@ -162,11 +158,11 @@ pub fn condition_speech_for_asr(samples_16k: [f32], whisper_mode: bool) -> Vec<f
     }
 
     // 1. Only run the IIR high-pass filter when real hardware DC bias (>0.005) is present;
-    // otherwise subtract the exact DC mean so acoustic phase is preserved 100% bit-cleanly.
+    // initialize prev_in = samples_16k[0] to prevent a startup impulse click, otherwise subtract exact mean.
     let dc = frame_dc_mean(samples_16k)
     let hp = Vec.with_capacity<f32>(n)
     if std.f32.abs(dc) > 0.005f32 {
-        let prev_in = 0.0f32
+        let prev_in = samples_16k[0]
         let prev_out = 0.0f32
         let alpha = 0.992f32
         for i in 0..n {
@@ -228,13 +224,35 @@ pub fn condition_speech_for_asr(samples_16k: [f32], whisper_mode: bool) -> Vec<f
     let best_run = 0u64
     let gap = 0u64
 
+    let max_zcr = if whisper_mode { 0.62f32 } else { 0.44f32 }
+    let max_hf = if whisper_mode { 1.75f32 } else { 1.35f32 }
+    // Compute temporal RMS modulation depth (coefficient of variation = std/mean) across frames.
+    // Stationary pink/white noise has flat energy (cv < 0.22); real speech has strong syllabic modulation (cv >= 0.25).
+    let rms_mean_acc = 0.0f64
+    for f in 0..n_frames {
+        rms_mean_acc = rms_mean_acc + f_rms[f].to_f64()
+    }
+    let rms_mean = rms_mean_acc / n_frames.to_f64()
+    let rms_var_acc = 0.0f64
+    for f in 0..n_frames {
+        let diff = f_rms[f].to_f64() - rms_mean
+        rms_var_acc = rms_var_acc + diff * diff
+    }
+    let rms_cv = if rms_mean > 0.0001f64 {
+        (std.f64.sqrt(rms_var_acc / n_frames.to_f64()) / rms_mean).to_f32()
+    } else {
+        0.0f32
+    }
+    let has_speech_modulation = rms_cv >= 0.24f32
+    let tight_ptt_tonal_floor = if whisper_mode { 0.020f32 } else { 0.032f32 }
+
     for f in 0..n_frames {
         let r = f_rms[f]
         let z = f_zcr[f]
         let hf = f_hf[f]
-        let above_noise = r >= thresh && z >= 0.010f32 && z <= 0.44f32 && hf < 1.35f32
-        // Also accept tight-clipped continuous loud voiced audio with zero silent margin.
-        let loud_tonal = r >= 0.045f32 && z >= 0.012f32 && z <= 0.16f32 && hf < 0.45f32
+        let above_noise = r >= thresh && z >= 0.010f32 && z <= max_zcr && hf < max_hf
+        // Accept tight-clipped continuous speech ONLY when it has genuine syllabic modulation (never flat pink noise).
+        let loud_tonal = has_speech_modulation && r >= tight_ptt_tonal_floor && z >= 0.012f32 && z <= 0.17f32 && hf < 0.45f32
         if above_noise || loud_tonal {
             voiced_count += 1u64
             if first_voiced == n_frames {

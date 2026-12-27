@@ -133,19 +133,25 @@ pub fn run_floating_ui() -> u8 needs {
 
     let poll_timer = std.time.Timer.start()
     let menu_timer = std.time.Timer.start()
+    let cfg_path = voice_config.config_path()
+    let models_dir = voice_config.models_root_dir()
+    let last_cfg_mtime = match (try std.sys.Fs.stat(cfg_path)).ok() { .Some(st) => st.modified.ns, .None => 0i64 }
+    let last_models_mtime = match (try std.sys.Fs.stat(models_dir)).ok() { .Some(st) => st.modified.ns, .None => 0i64 }
     let last_state = voice_ui.PillState {
         phase: "idle"
         offline: true
         dictation_style: cfg.dictation_style.clone()
         model: voice_config.model_dir_basename(voice_config.resolve_moonshine_dir(cfg))
         cleaner: cfg.cleaner_provider.clone()
-        bars: Vec.filled<u8>(14u64, 0u8)
+        bars: Vec.filled<u8>(7u64, 0u8)
     }
     pill.update(last_state)
 
     while true {
-        // 1. Poll live daemon HUD state at 50 Hz (every 20ms, synced 1:1 with 20ms mic frames!).
-        if poll_timer.elapsed_ms() >= 20u64 {
+        // 1. Adaptive HUD polling: 50 Hz ONLY when listening/transcribing, 4 Hz when idle (12.5x less idle overhead!).
+        let is_active_speech = last_state.phase == "listening" || last_state.phase == "transcribing"
+        let poll_ms = if is_active_speech { 20u64 } else { 250u64 }
+        if poll_timer.elapsed_ms() >= poll_ms {
             poll_timer = std.time.Timer.start()
             if (try voice_os.send_ipc_command(info.ipc_socket_path, .HudState)).ok() is .Some(hud_raw) && !hud_raw.is_empty() {
                 if (try std.json.decode<DaemonHudSnapshot>(hud_raw)).ok() is .Some(parsed) {
@@ -163,23 +169,32 @@ pub fn run_floating_ui() -> u8 needs {
                         cleaner: parsed.cleaner
                         preview: parsed.last_text
                     }
+                    pill.update(last_state)
                 }
             } else {
-                last_state.phase = "offline"
-                last_state.offline = false
-                last_state.rms_level = 0u8
-                last_state.elapsed_ms = 0u64
-                last_state.model = "daemon off"
-                last_state.bars = Vec.filled<u8>(14u64, 0u8)
+                if last_state.phase != "offline" {
+                    last_state.phase = "offline"
+                    last_state.offline = false
+                    last_state.rms_level = 0u8
+                    last_state.elapsed_ms = 0u64
+                    last_state.model = "daemon off"
+                    last_state.bars = Vec.filled<u8>(7u64, 0u8)
+                    pill.update(last_state)
+                }
             }
-            pill.update(last_state)
         }
 
-        // 2. Refresh installed local models & synced config periodically.
+        // 2. Refresh installed local models ONLY when config.json or models/ directory mtime actually changed!
         if menu_timer.elapsed_ms() >= 2500u64 {
             menu_timer = std.time.Timer.start()
-            cfg = load_cfg()
-            pill.set_models(build_pill_model_menu(cfg))
+            let cm = match (try std.sys.Fs.stat(cfg_path)).ok() { .Some(st) => st.modified.ns, .None => 0i64 }
+            let mm = match (try std.sys.Fs.stat(models_dir)).ok() { .Some(st) => st.modified.ns, .None => 0i64 }
+            if cm != last_cfg_mtime || mm != last_models_mtime {
+                last_cfg_mtime = cm
+                last_models_mtime = mm
+                cfg = load_cfg()
+                pill.set_models(build_pill_model_menu(cfg))
+            }
         }
 
         // 3. Pump smooth 30 FPS Cairo animation & handle pill button + `∨` dropdown actions.
@@ -276,7 +291,8 @@ pub fn run_floating_ui() -> u8 needs {
             }
         }
 
-        std.time.sleep(std.time.millis(14i64))
+        let sleep_ms = if last_state.phase == "listening" || last_state.phase == "transcribing" { 14i64 } else { 45i64 }
+        std.time.sleep(std.time.millis(sleep_ms))
     }
 
     0u8

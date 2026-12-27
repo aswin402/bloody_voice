@@ -358,7 +358,7 @@ pub fn run_desktop_app(start_active: bool) -> u8 needs {
         dictation_style: cfg.dictation_style.clone()
         model: voice_config.model_dir_basename(voice_config.resolve_moonshine_dir(cfg))
         cleaner: cfg.cleaner_provider.clone()
-        bars: Vec.filled<u8>(14u64, 0u8)
+        bars: Vec.filled<u8>(7u64, 0u8)
     }
 
     if power_on {
@@ -368,18 +368,23 @@ pub fn run_desktop_app(start_active: bool) -> u8 needs {
         pill.set_visible(false)
     }
     pill.update(last_state)
-    tray.update(voice_ui.TrayState {
+    let last_tray = voice_ui.TrayState {
         active: power_on
         phase: if power_on { "idle" } else { "offline" }
         dictation_style: cfg.dictation_style.clone()
         pill_visible: power_on && pill_visible
         model: last_state.model.clone()
-    })
+    }
+    tray.update(last_tray)
 
     std.sys.Stdio.eprintln("[bloody_voice] Desktop App ready (tray=${tray.is_open()}, active=$power_on, sock=$app_sock)")
 
     let poll_timer = std.time.Timer.start()
     let menu_timer = std.time.Timer.start()
+    let cfg_path = voice_config.config_path()
+    let models_dir = voice_config.models_root_dir()
+    let last_cfg_mtime = match (try std.sys.Fs.stat(cfg_path)).ok() { .Some(st) => st.modified.ns, .None => 0i64 }
+    let last_models_mtime = match (try std.sys.Fs.stat(models_dir)).ok() { .Some(st) => st.modified.ns, .None => 0i64 }
     let quit_requested = false
 
     while !quit_requested {
@@ -456,12 +461,14 @@ pub fn run_desktop_app(start_active: bool) -> u8 needs {
             std.sys.Net.close_quiet(move client)
         }
 
-        // 2. Poll warm daemon at 50 Hz ONLY when Bloody Voice is toggled ON (0% polling when OFF!).
-        if power_on && poll_timer.elapsed_ms() >= 20u64 {
+        // 2. Adaptive HUD polling: 50 Hz (20ms) ONLY while listening/transcribing; 4 Hz (250ms) when idle; 0 Hz when OFF!
+        let is_active_speech = last_state.phase == "listening" || last_state.phase == "transcribing"
+        let poll_interval_ms = if is_active_speech { 20u64 } else { 250u64 }
+        if power_on && poll_timer.elapsed_ms() >= poll_interval_ms {
             poll_timer = std.time.Timer.start()
             if (try voice_os.send_ipc_command(info.ipc_socket_path, .HudState)).ok() is .Some(hud_raw) && !hud_raw.is_empty() {
                 if (try std.json.decode<DaemonHudSnapshot>(hud_raw)).ok() is .Some(parsed) {
-                    last_state = voice_ui.PillState {
+                    let next_state = voice_ui.PillState {
                         phase: parsed.phase
                         offline: parsed.offline
                         cursor_ready: parsed.cursor_ready
@@ -475,29 +482,43 @@ pub fn run_desktop_app(start_active: bool) -> u8 needs {
                         cleaner: parsed.cleaner
                         preview: parsed.last_text
                     }
+                    last_state = move next_state
+                    pill.update(last_state)
                 }
             } else {
-                last_state.phase = "idle"
-                last_state.rms_level = 0u8
-                last_state.bars = Vec.filled<u8>(14u64, 0u8)
+                if last_state.phase != "idle" || last_state.rms_level != 0u8 {
+                    last_state.phase = "idle"
+                    last_state.rms_level = 0u8
+                    last_state.bars = Vec.filled<u8>(7u64, 0u8)
+                    pill.update(last_state)
+                }
             }
-            pill.update(last_state)
         }
 
-        // 3. Refresh tray icon/menu state cleanly (C side deduplicates unchanged states!).
-        tray.update(voice_ui.TrayState {
+        // 3. Deduplicate TrayState in Blood BEFORE crossing FFI (0 FFI allocs/sec when state is unchanged!).
+        let cur_tray = voice_ui.TrayState {
             active: power_on
             phase: if power_on { last_state.phase.clone() } else { "offline" }
             dictation_style: cfg.dictation_style.clone()
             pill_visible: power_on && pill_visible
             model: last_state.model.clone()
-        })
+        }
+        if cur_tray != last_tray {
+            tray.update(cur_tray)
+            last_tray = move cur_tray
+        }
 
-        // 4. Periodically refresh installed models when active.
+        // 4. Refresh installed models ONLY when config.json or models/ directory mtime actually changed!
         if power_on && menu_timer.elapsed_ms() >= 2500u64 {
             menu_timer = std.time.Timer.start()
-            cfg = load_cfg()
-            pill.set_models(build_pill_model_menu(cfg))
+            let cm = match (try std.sys.Fs.stat(cfg_path)).ok() { .Some(st) => st.modified.ns, .None => 0i64 }
+            let mm = match (try std.sys.Fs.stat(models_dir)).ok() { .Some(st) => st.modified.ns, .None => 0i64 }
+            if cm != last_cfg_mtime || mm != last_models_mtime {
+                last_cfg_mtime = cm
+                last_models_mtime = mm
+                cfg = load_cfg()
+                pill.set_models(build_pill_model_menu(cfg))
+            }
         }
 
         // 5. Handle System Bar / Tray clicks (1-click ON/OFF like Wi-Fi & Bluetooth!).
@@ -552,6 +573,27 @@ pub fn run_desktop_app(start_active: bool) -> u8 needs {
             .Toggle => {
                 if power_on {
                     let _ = try voice_os.send_ipc_command(info.ipc_socket_path, .Toggle)
+                    // Immediately fetch fresh HUD state so the pill transitions with 0ms visual lag.
+                    poll_timer = std.time.Timer.start()
+                    if (try voice_os.send_ipc_command(info.ipc_socket_path, .HudState)).ok() is .Some(hud_now) && !hud_now.is_empty() {
+                        if (try std.json.decode<DaemonHudSnapshot>(hud_now)).ok() is .Some(snap) {
+                            last_state = voice_ui.PillState {
+                                phase: snap.phase
+                                offline: snap.offline
+                                cursor_ready: snap.cursor_ready
+                                cursor_backend: snap.cursor_backend
+                                dictation_style: snap.dictation_style
+                                rms_level: snap.rms_level
+                                elapsed_ms: snap.elapsed_ms
+                                wpm: snap.wpm
+                                bars: snap.bars
+                                model: snap.model
+                                cleaner: snap.cleaner
+                                preview: snap.last_text
+                            }
+                            pill.update(last_state)
+                        }
+                    }
                 }
             }
             .Cancel => {
@@ -630,7 +672,15 @@ pub fn run_desktop_app(start_active: bool) -> u8 needs {
             }
         }
 
-        std.time.sleep(std.time.millis(if power_on { 14i64 } else { 40i64 }))
+        // Adaptive sleep: 14ms (71 Hz) ONLY during active listening/transcribing; 45ms idle ON; 75ms OFF.
+        let sleep_ms = if !power_on {
+            75i64
+        } else if last_state.phase == "listening" || last_state.phase == "transcribing" {
+            14i64
+        } else {
+            45i64
+        }
+        std.time.sleep(std.time.millis(sleep_ms))
     }
 
     0u8

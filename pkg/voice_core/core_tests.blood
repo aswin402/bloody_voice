@@ -122,3 +122,30 @@ test "end-to-end pure pipeline runs through Blood service layers" {
         assert t2.cleaner_provider == "snippet"
     }
 }
+
+test "cleaner preserves ordinary prose, math operators, brackets, non-file dots, and single-pass dictionary" {
+    // Ordinary "actually <verb>" and "don't scratch that" must NOT trigger backtracking!
+    assert tier0_clean("today we actually use Rust", .Dictate) == "Today we actually use Rust."
+    assert tier0_clean("don't scratch that itch", .Dictate) == "Don't scratch that itch."
+    // Clause-anchor backtracking keeps the clause prefix intact.
+    assert tier0_clean("send the email to Bob wait no Alice tomorrow morning", .Dictate) == "Send the email to Alice tomorrow morning."
+    // Standalone math operators and valid English doubles must survive!
+    assert tier0_clean("compute 10 - 5 now", .Dictate) == "Compute 10 - 5 now."
+    assert tier0_clean("she had had enough", .Dictate) == "She had had enough."
+    // Abbreviations must not falsely capitalize the following word.
+    assert tier0_clean("use tools e.g. blood and cargo", .Dictate) == "Use tools e.g. blood and cargo."
+    // Non-file "dot" stays untouched; wrapped files preserve both parens!
+    let files = ["pkg/voice_dsp/vad.blood"]
+    assert tag_workspace_files("red dot on screen and (vad.blood)", files) == "red dot on screen and (@pkg/voice_dsp/vad.blood)"
+    // Self-containing dictionary rules never cascade into double expansions!
+    let self_dict = [DictEntry { spoken: "flow", written: "Wispr Flow" }]
+    assert apply_dictionary("try flow today", self_dict) == "try Wispr Flow today"
+    // Token-based app mode routing prevents substring false positives.
+    assert resolve_mode_for_app("BarcodeScanner", [], .Dictate) == .Dictate
+    assert resolve_mode_for_app("Voicemail", [], .Dictate) == .Dictate
+    // LCS correction learner handles splits/merges (2 words -> 1 word).
+    let learned_merge = learn_corrections("open blood lang now", "open Blood now")
+    assert learned_merge.len() == 1u64
+    assert learned_merge[0].spoken == "blood lang"
+    assert learned_merge[0].written == "Blood"
+}

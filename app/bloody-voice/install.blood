@@ -81,13 +81,13 @@ import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 
 const BV_EXE = '${safe_exe}';
 
-function runAsync(argv, onDone) {
+function runAsync(argv, cancellable, onDone) {
     try {
         const proc = Gio.Subprocess.new(
             argv,
             Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_SILENCE
         );
-        proc.communicate_utf8_async(null, null, (p, res) => {
+        proc.communicate_utf8_async(null, cancellable, (p, res) => {
             try {
                 const [, stdout] = p.communicate_utf8_finish(res);
                 if (onDone) onDone((stdout || '').trim());
@@ -102,19 +102,20 @@ function runAsync(argv, onDone) {
 
 const BloodyVoiceToggle = GObject.registerClass(
 class BloodyVoiceToggle extends QuickSettings.QuickToggle {
-    _init(onSync) {
+    _init(cancellable, onSync) {
         super._init({
             title: 'Bloody Voice',
             subtitle: 'Off',
             iconName: 'audio-input-microphone-symbolic',
             toggleMode: false,
         });
+        this._cancellable = cancellable;
         this._onSync = onSync;
         this.connect('clicked', () => {
             const next = !this.checked;
             this.checked = next;
             this.subtitle = next ? 'Starting…' : 'Off';
-            runAsync([BV_EXE, 'app', 'toggle'], () => {
+            runAsync([BV_EXE, 'app', 'toggle'], this._cancellable, () => {
                 if (this._onSync) this._onSync();
             });
         });
@@ -125,11 +126,14 @@ const BloodyVoiceIndicator = GObject.registerClass(
 class BloodyVoiceIndicator extends QuickSettings.SystemIndicator {
     _init() {
         super._init();
+        this._destroyed = false;
+        this._cancellable = new Gio.Cancellable();
         this._indicator = this._addIndicator();
         this._indicator.iconName = 'audio-input-microphone-symbolic';
         this._indicator.visible = false;
 
-        this._toggle = new BloodyVoiceToggle(() => {
+        this._toggle = new BloodyVoiceToggle(this._cancellable, () => {
+            if (this._destroyed) return;
             this._scheduleRefresh(350);
             this._scheduleRefresh(1100);
         });
@@ -139,17 +143,19 @@ class BloodyVoiceIndicator extends QuickSettings.SystemIndicator {
     }
 
     _scheduleRefresh(ms) {
+        if (this._destroyed) return;
         const id = GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, () => {
             this._timers = this._timers.filter(t => t !== id);
-            this.syncStatus();
+            if (!this._destroyed) this.syncStatus();
             return GLib.SOURCE_REMOVE;
         });
         this._timers.push(id);
     }
 
     syncStatus() {
-        runAsync([BV_EXE, 'app', 'status'], (out) => {
-            if (!out || !this._toggle) return;
+        if (this._destroyed) return;
+        runAsync([BV_EXE, 'app', 'status'], this._cancellable, (out) => {
+            if (this._destroyed || !out || !this._toggle) return;
             try {
                 const s = JSON.parse(out);
                 const active = !!s.active;
@@ -165,6 +171,7 @@ class BloodyVoiceIndicator extends QuickSettings.SystemIndicator {
                     this._toggle.subtitle = s.style === 'realtime' ? 'Realtime' : 'Ready';
                 }
             } catch (_e) {
+                if (this._destroyed || !this._toggle) return;
                 this._toggle.checked = false;
                 this._toggle.subtitle = 'Off';
                 this._indicator.visible = false;
@@ -173,6 +180,11 @@ class BloodyVoiceIndicator extends QuickSettings.SystemIndicator {
     }
 
     destroy() {
+        this._destroyed = true;
+        if (this._cancellable) {
+            this._cancellable.cancel();
+            this._cancellable = null;
+        }
         for (const id of this._timers) {
             GLib.source_remove(id);
         }

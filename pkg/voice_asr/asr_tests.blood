@@ -233,3 +233,36 @@ test "detect_ngram_loop catches 2..8 token hallucination cycles" {
     assert detect_ngram_loop([1u32, 2u32, 3u32, 4u32, 2u32, 3u32, 4u32, 2u32, 3u32, 4u32]) == 3u64
     assert detect_ngram_loop([1u32, 2u32, 3u32, 1u32, 2u32, 4u32, 1u32, 2u32, 3u32]) == 0u64
 }
+
+test "moonshine min_audio_samples, slm eos array config, and LocalAgreement-2 overlap merge" {
+    let tiny = MoonshineConfig.tiny()
+    assert tiny.min_audio_samples() == 895u64
+    assert MoonshineConfig.base().min_audio_samples() == 895u64
+
+    // Multi-EOS JSON array parsing (Llama 3 / Qwen 2.5 style)
+    let slm_cfg = SlmConfig.from_hf_json(r#"{"eos_token_id": [151645, 151643], "head_dim": 64}"#)?
+    assert slm_cfg.eos_token_id == 151645u32
+    assert slm_cfg.is_eos(151645u32)
+    assert slm_cfg.is_eos(151643u32)
+    assert !slm_cfg.is_eos(42u32)
+    assert slm_cfg.resolved_head_dim() == 64u64
+
+    // LocalAgreement-2 longest common word prefix (case + outer punctuation insensitive)
+    assert word_lcp_len(["Hello,", "world", "today"], ["hello", "world!", "tomorrow"]) == 2u64
+    assert word_lcp_len(["alpha", "beta"], ["gamma", "beta"]) == 0u64
+
+    // Sliding-window suffix-prefix overlap deduplication
+    let merged = merge_overlap_words(move ["we", "shipped", "the", "new"], ["the", "new", "engine", "fast"])
+    assert merged == ["we", "shipped", "the", "new", "engine", "fast"]
+    let merged2 = merge_overlap_words(move ["hello", "world."], ["World", "again"])
+    assert merged2 == ["hello", "world.", "again"]
+
+    // Short audio below conv stem receptive field returns empty cleanly without error
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let dir = "/models/moonshine-short"
+        write_mini_moonshine_dir(dir)?
+        let m = MoonshineModel.load_dir(dir, true)?
+        let too_short = Vec.filled<f32>(20u64, 0.1f32)
+        assert m.transcribe(too_short)? == ""
+    }
+}

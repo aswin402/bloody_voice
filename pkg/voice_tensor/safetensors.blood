@@ -17,13 +17,15 @@ pub struct SafeTensors {
     priv entries: Map<str, SafeTensorMeta>
 }
 
-priv fn parse_safetensors_dtype(s: str) -> DType fails { TensorError } {
-    if s == "F32" { return .F32 }
-    if s == "F16" { return .F16 }
-    if s == "BF16" { return .BF16 }
-    if s == "I8" { return .I8 }
-    if s == "U8" { return .U8 }
-    fail .UnsupportedDType { dtype: s.clone() }
+priv fn parse_safetensors_dtype(s: str) -> DType {
+    match s {
+        "F32" => .F32
+        "F16" => .F16
+        "BF16" => .BF16
+        "I8" => .I8
+        "U8" => .U8
+        _ => .Other
+    }
 }
 
 /// Parse an owned `.safetensors` byte buffer (8-byte LE header len + JSON header + raw tensor payload).
@@ -33,7 +35,7 @@ pub fn SafeTensors.from_bytes(move bytes: Vec<u8>) -> SafeTensors fails { Tensor
     }
     let r = std.bytes.Reader.new(bytes)
     let .Some(header_len) = r.u64_le() else { fail .MalformedFormat { detail: "missing safetensors header len" } }
-    if 8u64 + header_len > bytes.len() {
+    if header_len > bytes.len() - 8u64 {
         fail .MalformedFormat { detail: "safetensors header len ($header_len) exceeds file size (${bytes.len()})" }
     }
     let header_slice = bytes.view_of()[8u64..(8u64 + header_len)]
@@ -59,7 +61,7 @@ pub fn SafeTensors.from_bytes(move bytes: Vec<u8>) -> SafeTensors fails { Tensor
                 let .Some(dt_s) = dt_v.as_str() else {
                     fail .MalformedFormat { detail: "tensor '$name' dtype not string" }
                 }
-                let dtype = parse_safetensors_dtype(dt_s)?
+                let dtype = parse_safetensors_dtype(dt_s)
 
                 let .Some(shape_v) = entry_val.get_view("shape") else {
                     fail .MalformedFormat { detail: "tensor '$name' missing shape" }
@@ -229,7 +231,7 @@ pub fn SafeTensorsStream.open(path: str) -> SafeTensorsStream needs { std.sys.Fs
                 let .Some(dt_s) = dt_v.as_str() else {
                     fail .MalformedFormat { detail: "tensor '$name' dtype not string" }
                 }
-                let dtype = parse_safetensors_dtype(dt_s)?
+                let dtype = parse_safetensors_dtype(dt_s)
                 let .Some(shape_v) = entry_val.get_view("shape") else {
                     fail .MalformedFormat { detail: "tensor '$name' missing shape" }
                 }
@@ -299,9 +301,15 @@ pub fn SafeTensorsStream.get_f16_bytes_par(st: SafeTensorsStream, name: str) -> 
     let (meta, raw) = st.read_raw_tensor(name)?
     let numel = shape_numel(meta.shape)
     if meta.dtype == .F16 {
+        if raw.len() < numel * 2u64 {
+            fail .MalformedFormat { detail: "truncated F16 tensor '$name'" }
+        }
         return (meta.shape, move raw)
     }
     if meta.dtype == .F32 {
+        if raw.len() < numel * 4u64 {
+            fail .MalformedFormat { detail: "truncated F32 tensor '$name'" }
+        }
         return (meta.shape, pack_raw_f32_bytes_to_f16_par(raw, numel))
     }
     let data = decode_bytes_to_f32(raw, meta.dtype, numel)?
@@ -326,6 +334,9 @@ pub fn SafeTensorsStream.get_weight_matrix_q8_par(st: SafeTensorsStream, name: s
     let rows = meta.shape[0]
     let cols = meta.shape[1]
     if meta.dtype == .F32 && (cols % QK8_0) == 0u64 {
+        if raw.len() < rows * cols * 4u64 {
+            fail .MalformedFormat { detail: "truncated F32 tensor '$name'" }
+        }
         let blocks = quantize_raw_f32_bytes_to_q8_0_par(raw, rows, cols)
         return WeightMatrix.from_q8_0_blocks(rows, cols, move blocks)?
     }
@@ -385,6 +396,16 @@ pub fn encode_safetensors(specs: [SafeTensorSpec]) -> Vec<u8> {
             .BF16 => {
                 for x in spec.data_f32 {
                     payload.push_u16_le(f32_to_bf16_bits(x))
+                }
+            }
+            .I8 => {
+                for x in spec.data_f32 {
+                    payload.push_byte(std.f32.clamp(std.f32.round(x), -128.0f32, 127.0f32).to_i8().to_u8())
+                }
+            }
+            .U8 => {
+                for x in spec.data_f32 {
+                    payload.push_byte(std.f32.clamp(std.f32.round(x), 0.0f32, 255.0f32).to_u8())
                 }
             }
             _ => {

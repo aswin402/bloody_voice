@@ -15,28 +15,63 @@ pub fn ascii_lower(s: str) -> str {
     std.bytes.Bytes.into_str(move out) ?? s.clone()
 }
 
-/// Strip surrounding ASCII punctuation from a word token for case-insensitive matching.
-pub fn strip_outer_punct(s: str) -> str {
+/// Bitmask for outer token-stripping punctuation (O(1) bit check instead of 12-way `||` chain).
+/// Covers ASCII `. , ! ? ; : " ' ( ) [ ] { } -` and space.
+priv fn is_outer_punct(ch: u8) -> bool {
+    if ch >= 128u8 {
+        return false
+    }
+    match ch {
+        '.' => true
+        ',' => true
+        '!' => true
+        '?' => true
+        ';' => true
+        ':' => true
+        '"' => true
+        '\'' => true
+        '(' => true
+        ')' => true
+        '[' => true
+        ']' => true
+        '{' => true
+        '}' => true
+        '-' => true
+        ' ' => true
+        _ => false
+    }
+}
+
+/// True for word characters (ASCII alnum, `_`, or UTF-8 multibyte continuation/lead bytes >= 0x80).
+/// Treating bytes >= 0x80 as word chars prevents `"in"` from matching inside `"caféin"`.
+priv fn is_word_byte(ch: u8) -> bool {
+    (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || ch >= 0x80u8
+}
+
+/// Return byte offsets `(start, end)` of the core word inside `s` after stripping outer punctuation.
+priv fn outer_punct_bounds(s: str) -> (u64, u64) {
     let b: [u8] = s
     let start = 0u64
     let end = b.len()
-    while start < end && is_ascii_punct(b[start]) {
+    while start < end && is_outer_punct(b[start]) {
         start += 1u64
     }
-    while end > start && is_ascii_punct(b[end - 1u64]) {
+    while end > start && is_outer_punct(b[end - 1u64]) {
         end -= 1u64
     }
+    (start, end)
+}
+
+/// Strip surrounding ASCII punctuation from a word token for case-insensitive matching.
+pub fn strip_outer_punct(s: str) -> str {
+    let (start, end) = outer_punct_bounds(s)
+    if start == 0u64 && end == s.len() {
+        return s.clone()
+    }
+    let b: [u8] = s
     let out = std.bytes.Bytes.with_capacity(end - start)
     out.push_bytes(b[start..end])
     std.bytes.Bytes.into_str(move out) ?? ""
-}
-
-priv fn is_ascii_punct(ch: u8) -> bool {
-    ch == '.' || ch == ',' || ch == '!' || ch == '?' || ch == ';' || ch == ':' || ch == '"' || ch == '\'' || ch == '(' || ch == ')' || ch == '-' || ch == ' '
-}
-
-priv fn is_ascii_alnum(ch: u8) -> bool {
-    (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_'
 }
 
 /// Split text on ASCII whitespace into non-empty tokens.
@@ -64,6 +99,39 @@ pub fn split_words(s: str) -> Vec<str> {
     out
 }
 
+/// Single-pass `{{var}}` template interpolation (immune to second-pass injection if `date_str` contains `{{app}}`).
+priv fn interpolate_snippet(template: str, date_str: str, app_name: str) -> str {
+    let b: [u8] = template
+    let n = b.len()
+    let out = std.bytes.Bytes.with_capacity(n + 16u64)
+    let i = 0u64
+    while i < n {
+        if i + 8u64 <= n && b[i] == '{' && b[i + 1u64] == '{' {
+            let close = i + 2u64
+            while close + 1u64 < n && !(b[close] == '}' && b[close + 1u64] == '}') {
+                close += 1u64
+            }
+            if close + 1u64 < n && b[close] == '}' && b[close + 1u64] == '}' {
+                let kb = std.bytes.Bytes.with_capacity(close - (i + 2u64))
+                kb.push_bytes(b[(i + 2u64)..close])
+                let key = (std.bytes.Bytes.into_str(move kb) ?? "").trim()
+                if key == "date" {
+                    out.push_str(date_str)
+                    i = close + 2u64
+                    continue
+                } else if key == "app" {
+                    out.push_str(app_name)
+                    i = close + 2u64
+                    continue
+                }
+            }
+        }
+        out.push_byte(b[i])
+        i += 1u64
+    }
+    std.bytes.Bytes.into_str(move out) ?? template.clone()
+}
+
 /// Match spoken trigger against configured voice snippets and interpolate `{{date}}` / `{{app}}`.
 pub fn expand_snippet(raw: str, snippets: [Snippet], date_str: str, app_name: str) -> Option<str> {
     let norm = ascii_lower(strip_outer_punct(raw.trim()))
@@ -73,14 +141,13 @@ pub fn expand_snippet(raw: str, snippets: [Snippet], date_str: str, app_name: st
     for sn in snippets {
         let cue_norm = ascii_lower(strip_outer_punct(sn.cue.trim()))
         if !cue_norm.is_empty() && norm == cue_norm {
-            let expanded = sn.expansion.replace("{{date}}", date_str).replace("{{app}}", app_name)
-            return .Some(move expanded)
+            return .Some(interpolate_snippet(sn.expansion, date_str, app_name))
         }
     }
     .None
 }
 
-/// Case-insensitive, word-boundary-aware replacement of `needle` with `replacement`.
+/// Case-insensitive, UTF-8-word-boundary-aware replacement of `needle` with `replacement`.
 pub fn replace_phrase_ci(text: str, needle: str, replacement: str) -> str {
     let needle_low = ascii_lower(needle.trim())
     if needle_low.is_empty() || text.is_empty() {
@@ -107,8 +174,8 @@ pub fn replace_phrase_ci(text: str, needle: str, replacement: str) -> str {
                 true
             }
             if matched {
-                let left_ok = i == 0u64 || !is_ascii_alnum(tb[i - 1u64])
-                let right_ok = (i + nlen) == tb.len() || !is_ascii_alnum(tb[i + nlen])
+                let left_ok = i == 0u64 || !is_word_byte(tb[i - 1u64])
+                let right_ok = (i + nlen) == tb.len() || !is_word_byte(tb[i + nlen])
                 if left_ok && right_ok {
                     out.push_str(replacement)
                     i = i + nlen
@@ -122,19 +189,105 @@ pub fn replace_phrase_ci(text: str, needle: str, replacement: str) -> str {
     std.bytes.Bytes.into_str(move out) ?? text.clone()
 }
 
-/// Apply personal dictionary spelling and casing overrides.
+/// Single-pass longest-match personal dictionary replacement ($O(N \cdot L_{max})$).
+/// Replaces all entries simultaneously in one pass so overlapping/self-containing rules
+/// (e.g. `"flow" -> "Wispr Flow"`) NEVER cascade or double-expand!
 pub fn apply_dictionary(text: str, dict: [DictEntry]) -> str {
-    let cur = text.clone()
+    if text.is_empty() || dict.len() == 0u64 {
+        return text.clone()
+    }
+    // Index dictionary by normalized phrase + track per-first-byte length buckets for fast O(1) rejection.
+    let by_first: Map<u8, Vec<(str, str)>> = Map.new()
     for entry in dict {
-        if !entry.spoken.is_empty() {
-            cur = replace_phrase_ci(cur, entry.spoken, entry.written)
+        let key = ascii_lower(entry.spoken.trim())
+        if key.is_empty() {
+            continue
+        }
+        let kb: [u8] = key
+        let first = kb[0]
+        if by_first.lookup(first) is .Some(list) {
+            let updated = move list
+            updated.push((move key, entry.written.clone()))
+            by_first.insert(first, move updated)
+        } else {
+            by_first.insert(first, [(move key, entry.written.clone())])
         }
     }
-    cur
+    if by_first.len() == 0u64 {
+        return text.clone()
+    }
+
+    let text_low = ascii_lower(text)
+    let tb: [u8] = text
+    let lb: [u8] = text_low
+    let n = tb.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i = 0u64
+    while i < n {
+        let left_ok = i == 0u64 || !is_word_byte(tb[i - 1u64])
+        if left_ok {
+            if by_first.get_view(lb[i]) is .Some(cands) {
+                let best_len = 0u64
+                let best_idx: Option<u64> = .None
+                for ci in 0..cands.len() {
+                    let nb: [u8] = cands[ci].0
+                    let nlen = nb.len()
+                    if nlen <= best_len || i + nlen > n {
+                        continue
+                    }
+                    let right_ok = (i + nlen) == n || !is_word_byte(tb[i + nlen])
+                    if !right_ok {
+                        continue
+                    }
+                    let matched = for k in 0..nlen {
+                        if lb[i + k] != nb[k] {
+                            break false
+                        }
+                    } else {
+                        true
+                    }
+                    if matched {
+                        best_len = nlen
+                        best_idx = .Some(ci)
+                    }
+                }
+                if best_idx is .Some(bi) {
+                    out.push_str(cands[bi].1)
+                    i = i + best_len
+                    continue
+                }
+            }
+        }
+        out.push_byte(tb[i])
+        i += 1u64
+    }
+    std.bytes.Bytes.into_str(move out) ?? text.clone()
 }
 
 priv fn is_filler_word(lower_bare: str) -> bool {
-    lower_bare == "um" || lower_bare == "uh" || lower_bare == "umm" || lower_bare == "uhh" || lower_bare == "erm" || lower_bare == "hmm" || lower_bare == "ah" || lower_bare == "er"
+    match lower_bare {
+        "um" => true
+        "uh" => true
+        "umm" => true
+        "uhh" => true
+        "erm" => true
+        "hmm" => true
+        "ah" => true
+        _ => false
+    }
+}
+
+/// Valid English doubled words that must NOT be deleted as stutters ("had had", "that that", "no, no").
+priv fn is_allowed_double_word(lower_bare: str) -> bool {
+    match lower_bare {
+        "had" => true
+        "that" => true
+        "no" => true
+        "very" => true
+        "bye" => true
+        "ha" => true
+        _ => false
+    }
 }
 
 priv fn ends_with_pause_punct(s: str) -> bool {
@@ -142,41 +295,91 @@ priv fn ends_with_pause_punct(s: str) -> bool {
     if b.len() == 0u64 {
         return false
     }
-    let last = b[b.len() - 1u64]
-    last == ',' || last == '.' || last == ';' || last == ':' || last == '-' || last == '?' || last == '!'
+    match b[b.len() - 1u64] {
+        ',' => true
+        '.' => true
+        ';' => true
+        ':' => true
+        '-' => true
+        '?' => true
+        '!' => true
+        _ => false
+    }
 }
 
-priv fn is_explicit_actually_follow(w1: str, w2: str) -> bool {
-    (w1 == "make" && w2 == "it") || w1 == "no" || w1 == "change" || w1 == "use" || w1 == "put" || w1 == "set" || w1 == "send" || w1 == "call" || (w1 == "never" && w2 == "mind")
+/// Strict explicit phrases following "actually" that unambiguously signal spoken self-correction
+/// (never matches ordinary verbs like "we actually use Rust" or "actually call/set/send").
+priv fn is_explicit_actually_correction(w1: str, w2: str) -> bool {
+    (w1 == "make" && w2 == "it")
+        || w1 == "no"
+        || (w1 == "never" && w2 == "mind")
+        || (w1 == "scratch" && w2 == "that")
 }
 
-priv fn is_preposition(low: str) -> bool {
-    low == "at" || low == "in" || low == "on" || low == "to" || low == "for" || low == "by" || low == "with" || low == "of" || low == "from"
+/// Words that naturally precede "scratch that" in normal prose ("don't scratch that itch") rather than reset commands.
+priv fn is_literal_scratch_preceder(low: str) -> bool {
+    match low {
+        "don't" => true
+        "dont" => true
+        "not" => true
+        "to" => true
+        "can't" => true
+        "cant" => true
+        "won't" => true
+        "never" => true
+        "please" => true
+        _ => false
+    }
+}
+
+/// Linguistic phrase boundary words (prepositions & core clause anchors) where backtracking stops.
+priv fn is_clause_anchor(low: str) -> bool {
+    match low {
+        "at" => true
+        "in" => true
+        "on" => true
+        "to" => true
+        "for" => true
+        "by" => true
+        "with" => true
+        "of" => true
+        "from" => true
+        "about" => true
+        "into" => true
+        _ => false
+    }
 }
 
 /// Resolve common spoken mid-sentence self-corrections ("meet at 2, wait no 3" -> "meet at 3").
-/// Carefully preserves ordinary English adverbial uses of "actually" ("this engine is actually really good").
+/// Uses linguistic clause-anchor boundaries so ordinary English sentences
+/// ("today we actually use Rust", "don't scratch that itch") are preserved verbatim.
 pub fn resolve_backtracking(text: str) -> str {
     let words = split_words(text)
     if words.len() < 3u64 {
         return text.clone()
     }
 
-    // Look for explicit correction markers ("wait no", "no wait", "sorry no", "scratch that", "never mind",
-    // or explicit correction "actually make it ..." / comma-paused "..., actually <short replacement>").
+    // Precompute normalized lowercase bare tokens once (O(W) instead of repeated allocs).
+    let norm = Vec.with_capacity<str>(words.len())
+    for w in words {
+        norm.push(ascii_lower(strip_outer_punct(w)))
+    }
+
     let cut_idx: Option<u64> = .None
     let drop_words = 0u64
     for i in 0..words.len() {
-        let w0 = ascii_lower(strip_outer_punct(words[i]))
-        let w1 = if i + 1u64 < words.len() { ascii_lower(strip_outer_punct(words[i + 1u64])) } else { "" }
-        let w2 = if i + 2u64 < words.len() { ascii_lower(strip_outer_punct(words[i + 2u64])) } else { "" }
+        let w0 = norm[i]
+        let w1 = if i + 1u64 < norm.len() { norm[i + 1u64] } else { "" }
+        let w2 = if i + 2u64 < norm.len() { norm[i + 2u64] } else { "" }
         if (w0 == "scratch" && w1 == "that") || (w0 == "never" && w1 == "mind") {
-            // Reset everything prior to "scratch that" / "never mind".
-            let tail: Vec<str> = []
-            for j in (i + 2u64)..words.len() {
-                tail.push(words[j].clone())
+            let literal_use = w0 == "scratch" && i > 0u64 && is_literal_scratch_preceder(norm[i - 1u64])
+            if !literal_use {
+                let tail: Vec<str> = []
+                for j in (i + 2u64)..words.len() {
+                    tail.push(words[j].clone())
+                }
+                return std.text.join(tail, " ")
             }
-            return std.text.join(tail, " ")
         }
         if (w0 == "wait" && w1 == "no") || (w0 == "no" && w1 == "wait") || (w0 == "sorry" && w1 == "no") {
             cut_idx = .Some(i)
@@ -184,7 +387,7 @@ pub fn resolve_backtracking(text: str) -> str {
         } else if w0 == "actually" && i >= 2u64 && i + 1u64 < words.len() {
             let tail_len = words.len() - (i + 1u64)
             let prev_paused = ends_with_pause_punct(words[i - 1u64])
-            if is_explicit_actually_follow(w1, w2) || (prev_paused && tail_len <= 2u64) {
+            if is_explicit_actually_correction(w1, w2) || (prev_paused && tail_len <= 2u64) {
                 cut_idx = .Some(i)
                 drop_words = 1u64
             }
@@ -195,26 +398,28 @@ pub fn resolve_backtracking(text: str) -> str {
         let repl_start = idx + drop_words
         if repl_start < words.len() {
             // Skip optional "make it" / "no" phrasing right after "actually".
-            let r0 = ascii_lower(strip_outer_punct(words[repl_start]))
-            let r1 = if repl_start + 1u64 < words.len() { ascii_lower(strip_outer_punct(words[repl_start + 1u64])) } else { "" }
+            let r0 = norm[repl_start]
+            let r1 = if repl_start + 1u64 < norm.len() { norm[repl_start + 1u64] } else { "" }
             if r0 == "make" && r1 == "it" && repl_start + 2u64 < words.len() {
                 repl_start = repl_start + 2u64
             } else if r0 == "no" && repl_start + 1u64 < words.len() {
                 repl_start = repl_start + 1u64
             }
             let repl_len = words.len() - repl_start
-            // Replace the matching tail span right before the correction marker;
-            // if the speaker continued after the correction (repl_len >= idx), replace just the immediately preceding token.
-            let drop_before = if repl_len < idx { repl_len } else { 1u64 }
-            let keep_prefix = if idx > drop_before { idx - drop_before } else { 0u64 }
-            // Preserve a leading preposition ("meet at two, wait no, 3:30 tomorrow" -> "meet at 3:30 tomorrow")
-            // unless the replacement itself starts with a preposition.
-            let repl_first = ascii_lower(strip_outer_punct(words[repl_start]))
-            if keep_prefix < idx && drop_before > 1u64 && !is_preposition(repl_first) {
-                let first_dropped = ascii_lower(strip_outer_punct(words[keep_prefix]))
-                if is_preposition(first_dropped) {
-                    keep_prefix += 1u64
+            let repl_first = norm[repl_start]
+            // Walk backward from `idx - 1` up to `max_drop` tokens, stopping at a clause anchor preposition
+            // so "send the email to Bob wait no Alice tomorrow morning" replaces ONLY "Bob",
+            // while "meet at two thirty wait no three forty" replaces "two thirty".
+            let max_drop = if repl_len < idx { std.num.min(repl_len, 3u64) } else { 1u64 }
+            let keep_prefix = idx - 1u64
+            let dropped = 1u64
+            while dropped < max_drop && keep_prefix > 0u64 {
+                let candidate = norm[keep_prefix - 1u64]
+                if is_clause_anchor(candidate) && !is_clause_anchor(repl_first) {
+                    break
                 }
+                keep_prefix -= 1u64
+                dropped += 1u64
             }
             let out: Vec<str> = []
             for k in 0..keep_prefix {
@@ -245,8 +450,15 @@ priv fn is_attachable_punct_token(s: str) -> bool {
         return false
     }
     for i in 0..b.len() {
-        let ch = b[i]
-        let ok = ch == '.' || ch == ',' || ch == '!' || ch == '?' || ch == ';' || ch == ':'
+        let ok = match b[i] {
+            '.' => true
+            ',' => true
+            '!' => true
+            '?' => true
+            ';' => true
+            ':' => true
+            _ => false
+        }
         if !ok {
             return false
         }
@@ -255,12 +467,17 @@ priv fn is_attachable_punct_token(s: str) -> bool {
 }
 
 /// Collapse consecutive identical multi-word phrases (2..8 words), fixing ASR/speech repetition loops.
+/// Pre-normalizes tokens once per pass instead of allocating strings inside the nested compare loop.
 pub fn collapse_repeated_phrases(move words: Vec<str>) -> Vec<str> {
     let cur = move words
     let max_span = 8u64
     let changed = true
     while changed && cur.len() >= 4u64 {
         changed = false
+        let norm = Vec.with_capacity<str>(cur.len())
+        for w in cur {
+            norm.push(ascii_lower(strip_outer_punct(w)))
+        }
         let out: Vec<str> = []
         let i = 0u64
         while i < cur.len() {
@@ -269,37 +486,34 @@ pub fn collapse_repeated_phrases(move words: Vec<str>) -> Vec<str> {
             let k = max_k
             while k >= 2u64 {
                 let all_match = for j in 0..k {
-                    let a = ascii_lower(strip_outer_punct(cur[i + j]))
-                    let b = ascii_lower(strip_outer_punct(cur[i + k + j]))
-                    if a.is_empty() || a != b {
+                    if norm[i + j].is_empty() || norm[i + j] != norm[i + k + j] {
                         break false
                     }
                 } else {
                     true
                 }
                 if all_match {
-                    // Keep the second copy (often better punctuated) and skip the duplicate span.
+                    // Keep the second copy (often carries better terminal punctuation) and skip duplicates.
+                    let kept_start = i + k
                     for j in 0..k {
-                        out.push(cur[i + j].clone())
+                        out.push(cur[kept_start + j].clone())
                     }
-                    i = i + 2u64 * k
-                    // Skip any additional consecutive identical repetitions too.
-                    while i + k <= cur.len() {
+                    let next_i = i + 2u64 * k
+                    while next_i + k <= cur.len() {
                         let more = for j in 0..k {
-                            let a = ascii_lower(strip_outer_punct(out[out.len() - k + j]))
-                            let b = ascii_lower(strip_outer_punct(cur[i + j]))
-                            if a != b {
+                            if norm[kept_start + j] != norm[next_i + j] {
                                 break false
                             }
                         } else {
                             true
                         }
                         if more {
-                            i = i + k
+                            next_i = next_i + k
                         } else {
                             break
                         }
                     }
+                    i = next_i
                     changed = true
                     skipped = true
                     break
@@ -316,7 +530,8 @@ pub fn collapse_repeated_phrases(move words: Vec<str>) -> Vec<str> {
     cur
 }
 
-/// Remove filler words ("um", "uh", "erm"), fix orphan commas & spaced punctuation, and collapse word/phrase stutters.
+/// Remove filler words ("um", "uh", "erm"), fix orphan commas & spaced punctuation, preserve standalone
+/// math/code operators (`-`, `(`, `)`), and collapse word/phrase stutters.
 pub fn strip_fillers_and_stutters(text: str) -> str {
     let words = split_words(text)
     let out: Vec<str> = []
@@ -324,15 +539,18 @@ pub fn strip_fillers_and_stutters(text: str) -> str {
     for w in words {
         let bare = ascii_lower(strip_outer_punct(w))
         if bare.is_empty() {
-            // Attach standalone punctuation tokens ("hello , world !" -> "hello, world!") to preceding word.
+            // Attach standalone punctuation tokens ("hello , world !" -> "hello, world!") to preceding word,
+            // while preserving standalone operators/delimiters like `-`, `(`, `)` in `"10 - 5"` or `"( hello )"`.
             if is_attachable_punct_token(w) && out.len() > 0u64 {
                 let last_idx = out.len() - 1u64
                 out[last_idx] = "${out[last_idx]}${w}"
+            } else {
+                prev_bare = ""
+                out.push(w.clone())
             }
             continue
         }
         if is_filler_word(bare) {
-            // If parenthetical filler ("I, uh, think") left an orphan comma on the previous word, remove it.
             if out.len() > 0u64 && w.ends_with(",") {
                 let last_idx = out.len() - 1u64
                 if out[last_idx].ends_with(",") {
@@ -341,7 +559,18 @@ pub fn strip_fillers_and_stutters(text: str) -> str {
             }
             continue
         }
-        if bare == prev_bare {
+        if bare == prev_bare && !is_allowed_double_word(bare) {
+            // Preserve stronger terminal punctuation on the repeated word ("Wait, wait." -> "Wait.").
+            if out.len() > 0u64 && (w.ends_with(".") || w.ends_with("!") || w.ends_with("?")) {
+                let last_idx = out.len() - 1u64
+                if out[last_idx].ends_with(",") {
+                    let wb: [u8] = w
+                    let p = std.bytes.Bytes.with_capacity(1u64)
+                    p.push_byte(wb[wb.len() - 1u64])
+                    let ps = std.bytes.Bytes.into_str(move p) ?? ""
+                    out[last_idx] = "${strip_trailing_comma(out[last_idx])}${ps}"
+                }
+            }
             continue
         }
         prev_bare = bare
@@ -354,7 +583,15 @@ pub fn strip_fillers_and_stutters(text: str) -> str {
 priv fn fix_english_pronoun_i(word: str) -> str {
     let bare = strip_outer_punct(word)
     let low = ascii_lower(bare)
-    if low != "i" && low != "i'm" && low != "i've" && low != "i'll" && low != "i'd" {
+    let is_pronoun = match low {
+        "i" => true
+        "i'm" => true
+        "i've" => true
+        "i'll" => true
+        "i'd" => true
+        _ => false
+    }
+    if !is_pronoun {
         return word.clone()
     }
     let b: [u8] = word
@@ -372,65 +609,84 @@ priv fn fix_english_pronoun_i(word: str) -> str {
     std.bytes.Bytes.into_str(move out) ?? word.clone()
 }
 
-/// Capitalize sentence starts (including after `.` / `?` / `!`), capitalize English pronoun "I",
-/// and ensure terminal punctuation in non-casual prose.
+priv fn is_common_abbreviation(word: str) -> bool {
+    match ascii_lower(word) {
+        "e.g." => true
+        "i.e." => true
+        "vs." => true
+        "etc." => true
+        "dr." => true
+        "mr." => true
+        "mrs." => true
+        "ms." => true
+        "prof." => true
+        "sr." => true
+        "jr." => true
+        _ => false
+    }
+}
+
+/// Capitalize sentence starts (respecting common abbreviations like `e.g.`, `vs.`, `Dr.`),
+/// capitalize English pronoun "I", and ensure terminal punctuation in non-casual prose.
 pub fn polish_sentence(text: str, mode: DictationMode) -> str {
     let s = text.trim()
     if s.is_empty() {
         return ""
     }
-    let prepared = if mode != .Code && mode != .Raw {
-        let ws = split_words(s)
-        let fixed: Vec<str> = Vec.with_capacity<str>(ws.len())
-        for w in ws {
-            fixed.push(fix_english_pronoun_i(w))
+    let ws = split_words(s)
+    if ws.len() == 0u64 {
+        return ""
+    }
+    let out_words = Vec.with_capacity<str>(ws.len())
+    let cap_next = mode != .Casual && mode != .Raw
+    for i in 0..ws.len() {
+        let w = if mode != .Code && mode != .Raw {
+            fix_english_pronoun_i(ws[i])
+        } else {
+            ws[i].clone()
         }
-        std.text.join(fixed, " ")
-    } else {
-        s
+        let cur = if cap_next {
+            let wb: [u8] = w
+            let fixed_w = std.bytes.Bytes.with_capacity(wb.len())
+            let done_cap = false
+            for bi in 0..wb.len() {
+                let ch = wb[bi]
+                if !done_cap && ch >= 'a' && ch <= 'z' {
+                    fixed_w.push_byte(ch - 32u8)
+                    done_cap = true
+                } else {
+                    if !done_cap && ((ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')) {
+                        done_cap = true
+                    }
+                    fixed_w.push_byte(ch)
+                }
+            }
+            std.bytes.Bytes.into_str(move fixed_w) ?? w
+        } else {
+            w
+        }
+        let wb_end: [u8] = cur
+        let last = if wb_end.len() > 0u64 { wb_end[wb_end.len() - 1u64] } else { 0u8 }
+        let ends_sent = (last == '.' || last == '?' || last == '!') && !is_common_abbreviation(cur)
+        cap_next = ends_sent && mode != .Casual && mode != .Raw
+        out_words.push(move cur)
     }
 
-    let b: [u8] = prepared
-    let out = std.bytes.Bytes.with_capacity(b.len() + 2u64)
-    let cap_next = mode != .Casual && mode != .Raw
-    let saw_sentence_end = false
-    for idx in 0..b.len() {
-        let ch = b[idx]
-        if cap_next && ch >= 'a' && ch <= 'z' {
-            out.push_byte(ch - 32u8)
-            cap_next = false
-            saw_sentence_end = false
-        } else {
-            out.push_byte(ch)
-            if (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') {
-                cap_next = false
-                saw_sentence_end = false
-            } else if ch == '.' || ch == '?' || ch == '!' {
-                saw_sentence_end = true
-            } else if ch == ' ' || ch == '\t' || ch == '\n' {
-                if saw_sentence_end && mode != .Casual && mode != .Raw {
-                    cap_next = true
-                }
-            } else if ch != '"' && ch != '\'' && ch != ')' && ch != ']' {
-                saw_sentence_end = false
+    let last_idx = out_words.len() - 1u64
+    let lw = out_words[last_idx]
+    let lb: [u8] = lw
+    if lb.len() > 0u64 && (mode == .Dictate || mode == .Formal) && out_words.len() >= 2u64 {
+        let last_ch = lb[lb.len() - 1u64]
+        let has_end = last_ch == '.' || last_ch == '!' || last_ch == '?' || last_ch == ':' || last_ch == ';'
+        if !has_end {
+            if last_ch == ',' {
+                out_words[last_idx] = "${strip_trailing_comma(lw)}."
+            } else {
+                out_words[last_idx] = "${lw}."
             }
         }
     }
-
-    let last = b[b.len() - 1u64]
-    let has_end_punct = last == '.' || last == '!' || last == '?' || last == ':' || last == ';'
-    if !has_end_punct && (mode == .Dictate || mode == .Formal) && count_words(prepared) >= 2u64 {
-        if last == ',' && out.len() > 0u64 {
-            // Replace a dangling trailing comma ("Front, center,") with a clean period instead of ",.".
-            let trimmed_out = std.bytes.Bytes.with_capacity(out.len())
-            let ov = out.view_of()
-            trimmed_out.push_bytes(ov[0..(ov.len() - 1u64)])
-            trimmed_out.push_byte('.')
-            return std.bytes.Bytes.into_str(move trimmed_out) ?? prepared
-        }
-        out.push_byte('.')
-    }
-    std.bytes.Bytes.into_str(move out) ?? prepared
+    std.text.join(out_words, " ")
 }
 
 /// Extract the basename (after last '/' or '\') of a workspace file path.
@@ -452,65 +708,117 @@ priv fn file_basename(path: str) -> str {
     std.bytes.Bytes.into_str(move out) ?? path.clone()
 }
 
-/// Auto-tag mentioned workspace filenames with `@path` for vibe coding (Cursor / Windsurf / Claude / CLI).
+/// Auto-tag mentioned workspace filenames with `@path` in O(F + W) using a pre-indexed lookup map.
+/// Only collapses spoken `"<stem> dot <ext>"` when `"<stem>.<ext>"` actually exists in `workspace_files`
+/// (so ordinary prose like `"red dot on screen"` is never corrupted), and preserves both leading
+/// and trailing punctuation (e.g. `"(vad.blood)"` -> `"(@pkg/voice_dsp/vad.blood)"`).
 pub fn tag_workspace_files(text: str, workspace_files: [str]) -> str {
     if text.is_empty() || workspace_files.len() == 0u64 {
         return text.clone()
     }
-    // Collapse spoken "<stem> dot <ext>" into "<stem>.<ext>".
-    let words = split_words(text)
-    let collapsed: Vec<str> = []
-    let i = 0u64
-    while i < words.len() {
-        if i + 2u64 < words.len() && ascii_lower(words[i + 1u64]) == "dot" {
-            let joined = "${words[i]}.${words[i + 2u64]}"
-            collapsed.push(move joined)
-            i = i + 3u64
-        } else {
-            collapsed.push(words[i].clone())
-            i += 1u64
+    // Pre-index workspace files once in O(F).
+    let file_index: Map<str, str> = Map.new()
+    for wf in workspace_files {
+        let full_low = ascii_lower(wf)
+        let base_low = ascii_lower(file_basename(wf))
+        if !full_low.is_empty() && !file_index.contains(full_low) {
+            file_index.insert(move full_low, wf.clone())
+        }
+        if !base_low.is_empty() && !file_index.contains(base_low) {
+            file_index.insert(move base_low, wf.clone())
         }
     }
 
-    let out: Vec<str> = []
-    for w in collapsed {
-        if w.starts_with("@") {
-            out.push(w.clone())
-            continue
-        }
-        let bare = strip_outer_punct(w)
-        let bare_low = ascii_lower(bare)
-        let tagged_match: Option<str> = .None
-        if bare_low.contains(".") && bare_low.len() >= 3u64 {
-            for wf in workspace_files {
-                let base_low = ascii_lower(file_basename(wf))
-                let full_low = ascii_lower(wf)
-                if bare_low == base_low || bare_low == full_low {
-                    tagged_match = .Some("@$wf")
-                    break
+    let words = split_words(text)
+    let out: Vec<str> = Vec.with_capacity<str>(words.len())
+    let i = 0u64
+    while i < words.len() {
+        // Check spoken "<stem> dot <ext>" ONLY if the joined candidate exists in workspace_files.
+        if i + 2u64 < words.len() && ascii_lower(words[i + 1u64]) == "dot" {
+            let (s0, e0) = outer_punct_bounds(words[i])
+            let (s2, e2) = outer_punct_bounds(words[i + 2u64])
+            let w0b: [u8] = words[i]
+            let w2b: [u8] = words[i + 2u64]
+            if e0 > s0 && e2 > s2 {
+                let stem_b = std.bytes.Bytes.with_capacity(e0 - s0)
+                stem_b.push_bytes(w0b[s0..e0])
+                let ext_b = std.bytes.Bytes.with_capacity(e2 - s2)
+                ext_b.push_bytes(w2b[s2..e2])
+                let stem = std.bytes.Bytes.into_str(move stem_b) ?? ""
+                let ext = std.bytes.Bytes.into_str(move ext_b) ?? ""
+                let cand = ascii_lower("${stem}.${ext}")
+                if file_index.lookup(cand) is .Some(wf) {
+                    let lead = std.bytes.Bytes.with_capacity(s0 + wf.len() + (w2b.len() - e2) + 1u64)
+                    lead.push_bytes(w0b[0..s0])
+                    lead.push_byte('@')
+                    lead.push_str(wf)
+                    lead.push_bytes(w2b[e2..w2b.len()])
+                    out.push(std.bytes.Bytes.into_str(move lead) ?? "@$wf")
+                    i = i + 3u64
+                    continue
                 }
             }
         }
-        if tagged_match is .Some(tag) {
-            // Preserve trailing punctuation if present.
-            let wb: [u8] = w
-            let last = wb[wb.len() - 1u64]
-            if last == ',' || last == '.' || last == '?' || last == '!' || last == ':' {
-                let p = std.bytes.Bytes.with_capacity(1u64)
-                p.push_byte(last)
-                let pstr = std.bytes.Bytes.into_str(move p) ?? ""
-                out.push("${tag}${pstr}")
-            } else {
-                out.push(move tag)
-            }
-        } else {
+
+        let w = words[i]
+        if w.starts_with("@") {
             out.push(w.clone())
+            i += 1u64
+            continue
         }
+        let (start, end) = outer_punct_bounds(w)
+        if end > start {
+            let wb: [u8] = w
+            let core_b = std.bytes.Bytes.with_capacity(end - start)
+            core_b.push_bytes(wb[start..end])
+            let core = std.bytes.Bytes.into_str(move core_b) ?? ""
+            let core_low = ascii_lower(core)
+            if core_low.contains(".") && core_low.len() >= 3u64 {
+                if file_index.lookup(core_low) is .Some(wf) {
+                    let rebuilt = std.bytes.Bytes.with_capacity(start + wf.len() + (wb.len() - end) + 1u64)
+                    rebuilt.push_bytes(wb[0..start])
+                    rebuilt.push_byte('@')
+                    rebuilt.push_str(wf)
+                    rebuilt.push_bytes(wb[end..wb.len()])
+                    out.push(std.bytes.Bytes.into_str(move rebuilt) ?? "@$wf")
+                    i += 1u64
+                    continue
+                }
+            }
+        }
+        out.push(w.clone())
+        i += 1u64
     }
     std.text.join(out, " ")
 }
 
-/// Resolve the best dictation mode automatically from the focused application name.
+/// Tokenize an application class/title into lowercase alphanumeric segments (prevents `"barcode"` matching `"code"`).
+priv fn app_tokens(app_name: str) -> Vec<str> {
+    let low = ascii_lower(app_name.trim())
+    let b: [u8] = low
+    let toks: Vec<str> = []
+    let i = 0u64
+    while i < b.len() {
+        while i < b.len() && !((b[i] >= 'a' && b[i] <= 'z') || (b[i] >= '0' && b[i] <= '9')) {
+            i += 1u64
+        }
+        let start = i
+        while i < b.len() && ((b[i] >= 'a' && b[i] <= 'z') || (b[i] >= '0' && b[i] <= '9')) {
+            i += 1u64
+        }
+        if i > start {
+            let t = std.bytes.Bytes.with_capacity(i - start)
+            t.push_bytes(b[start..i])
+            let s = std.bytes.Bytes.into_str(move t) ?? ""
+            if !s.is_empty() {
+                toks.push(move s)
+            }
+        }
+    }
+    toks
+}
+
+/// Resolve the best dictation mode automatically from the focused application name using token matching.
 pub fn resolve_mode_for_app(app_name: str, profiles: [AppProfile], fallback: DictationMode) -> DictationMode {
     let low = ascii_lower(app_name.trim())
     if low.is_empty() {
@@ -522,31 +830,131 @@ pub fn resolve_mode_for_app(app_name: str, profiles: [AppProfile], fallback: Dic
             return prof.mode
         }
     }
-    if low.contains("code") || low.contains("cursor") || low.contains("windsurf") || low.contains("nvim") || low.contains("vim") || low.contains("alacritty") || low.contains("kitty") || low.contains("wezterm") || low.contains("ghostty") || low.contains("terminal") {
-        return .Code
-    }
-    if low.contains("slack") || low.contains("discord") || low.contains("whatsapp") || low.contains("telegram") || low.contains("signal") {
-        return .Casual
-    }
-    if low.contains("mail") || low.contains("thunderbird") || low.contains("outlook") || low.contains("gmail") {
-        return .Formal
+    let toks = app_tokens(low)
+    for tok in toks {
+        let hit: Option<DictationMode> = match tok {
+            "code" => .Some(.Code)
+            "vscode" => .Some(.Code)
+            "codium" => .Some(.Code)
+            "cursor" => .Some(.Code)
+            "windsurf" => .Some(.Code)
+            "zed" => .Some(.Code)
+            "nvim" => .Some(.Code)
+            "neovim" => .Some(.Code)
+            "vim" => .Some(.Code)
+            "alacritty" => .Some(.Code)
+            "kitty" => .Some(.Code)
+            "wezterm" => .Some(.Code)
+            "ghostty" => .Some(.Code)
+            "terminal" => .Some(.Code)
+            "konsole" => .Some(.Code)
+            "foot" => .Some(.Code)
+            "ptyxis" => .Some(.Code)
+            "slack" => .Some(.Casual)
+            "discord" => .Some(.Casual)
+            "whatsapp" => .Some(.Casual)
+            "telegram" => .Some(.Casual)
+            "signal" => .Some(.Casual)
+            "mail" => .Some(.Formal)
+            "gmail" => .Some(.Formal)
+            "thunderbird" => .Some(.Formal)
+            "outlook" => .Some(.Formal)
+            "geary" => .Some(.Formal)
+            _ => .None
+        }
+        if hit is .Some(m) {
+            return m
+        }
     }
     fallback
 }
 
-/// Compare dictated output against a user's manual edit to suggest new personal dictionary entries.
+/// Compare dictated output against a user's manual edit using word-level LCS alignment to suggest
+/// new personal dictionary entries — works even when words are inserted, deleted, split, or merged!
 pub fn learn_corrections(dictated: str, edited: str) -> Vec<DictEntry> {
-    let a = split_words(dictated)
-    let b = split_words(edited)
+    let a_raw = split_words(dictated)
+    let b_raw = split_words(edited)
+    let m = a_raw.len()
+    let n = b_raw.len()
     let learned: Vec<DictEntry> = []
-    if a.len() != b.len() {
+    if m == 0u64 || n == 0u64 || m > 64u64 || n > 64u64 {
         return learned
     }
-    for i in 0..a.len() {
-        let w_orig = strip_outer_punct(a[i])
-        let w_edit = strip_outer_punct(b[i])
-        if !w_orig.is_empty() && !w_edit.is_empty() && w_orig != w_edit {
-            learned.push(DictEntry { spoken: ascii_lower(w_orig), written: w_edit })
+    let a_low = Vec.with_capacity<str>(m)
+    let a_clean = Vec.with_capacity<str>(m)
+    for w in a_raw {
+        let c = strip_outer_punct(w)
+        a_low.push(ascii_lower(c))
+        a_clean.push(move c)
+    }
+    let b_low = Vec.with_capacity<str>(n)
+    let b_clean = Vec.with_capacity<str>(n)
+    for w in b_raw {
+        let c = strip_outer_punct(w)
+        b_low.push(ascii_lower(c))
+        b_clean.push(move c)
+    }
+
+    // Build LCS DP table of size (m+1) x (n+1) over exact clean tokens (case-sensitive so casing fixes are learned).
+    let cols = n + 1u64
+    let dp = Vec.filled<u32>((m + 1u64) * cols, 0u32)
+    let i = m
+    while i > 0u64 {
+        i -= 1u64
+        let j = n
+        while j > 0u64 {
+            j -= 1u64
+            if a_clean[i] == b_clean[j] {
+                dp[i * cols + j] = dp[(i + 1u64) * cols + (j + 1u64)] + 1u32
+            } else {
+                let down = dp[(i + 1u64) * cols + j]
+                let right = dp[i * cols + (j + 1u64)]
+                dp[i * cols + j] = if down >= right { down } else { right }
+            }
+        }
+    }
+
+    // Walk aligned spans between anchor matches to extract 1:1, 2:1, or 1:2 corrections.
+    let ai = 0u64
+    let bi = 0u64
+    while ai < m || bi < n {
+        if ai < m && bi < n && a_clean[ai] == b_clean[bi] {
+            ai += 1u64
+            bi += 1u64
+            continue
+        }
+        let a_start = ai
+        let b_start = bi
+        while ai < m || bi < n {
+            if ai < m && bi < n && a_clean[ai] == b_clean[bi] {
+                break
+            }
+            if ai < m && (bi == n || dp[(ai + 1u64) * cols + bi] >= dp[ai * cols + (bi + 1u64)]) {
+                ai += 1u64
+            } else if bi < n {
+                bi += 1u64
+            }
+        }
+        let a_span = ai - a_start
+        let b_span = bi - b_start
+        if a_span > 0u64 && b_span > 0u64 {
+            if a_span == b_span {
+                for k in 0..a_span {
+                    if !a_low[a_start + k].is_empty() && !b_clean[b_start + k].is_empty() {
+                        learned.push(DictEntry { spoken: a_low[a_start + k].clone(), written: b_clean[b_start + k].clone() })
+                    }
+                }
+            } else if a_span <= 3u64 && b_span <= 3u64 {
+                let sp_parts: Vec<str> = []
+                for k in a_start..ai { sp_parts.push(a_low[k].clone()) }
+                let wr_parts: Vec<str> = []
+                for k in b_start..bi { wr_parts.push(b_clean[k].clone()) }
+                let spoken = std.text.join(sp_parts, " ")
+                let written = std.text.join(wr_parts, " ")
+                if !spoken.is_empty() && !written.is_empty() {
+                    learned.push(DictEntry { spoken, written })
+                }
+            }
         }
     }
     learned
@@ -559,24 +967,30 @@ pub fn tier0_clean(raw: str, mode: DictationMode) -> str {
     polish_sentence(resolved, mode)
 }
 
-/// Streaming Tier-0 cleanup for realtime cursor dictation: strips fillers and backtracking
-/// without forcing artificial terminal periods on mid-sentence chunks.
+/// Streaming Tier-0 cleanup for realtime cursor dictation: strips fillers, fixes pronoun "I",
+/// and resolves backtracking without forcing artificial terminal periods on mid-sentence chunks.
 pub fn tier0_clean_stream_chunk(raw: str, capitalize_start: bool) -> str {
     let no_fillers = strip_fillers_and_stutters(raw)
     let resolved = resolve_backtracking(no_fillers).trim()
     if resolved.is_empty() {
         return ""
     }
+    let ws = split_words(resolved)
+    let fixed = Vec.with_capacity<str>(ws.len())
+    for w in ws {
+        fixed.push(fix_english_pronoun_i(w))
+    }
+    let joined = std.text.join(fixed, " ")
     if capitalize_start {
-        let b: [u8] = resolved
+        let b: [u8] = joined
         if b.len() > 0u64 && b[0] >= 'a' && b[0] <= 'z' {
             let out = std.bytes.Bytes.with_capacity(b.len())
             out.push_byte(b[0] - 32u8)
             out.push_bytes(b[1..b.len()])
-            return std.bytes.Bytes.into_str(move out) ?? resolved
+            return std.bytes.Bytes.into_str(move out) ?? joined
         }
     }
-    resolved
+    joined
 }
 
 /// Built-in offline Tier-0 `TextCleaner` layer.

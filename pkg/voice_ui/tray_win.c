@@ -44,8 +44,9 @@ static void wt_queue_cmd(const char *cmd) {
 static HICON make_dot_icon(COLORREF bg, COLORREF fg) {
     HDC screen = GetDC(NULL);
     HDC dc = CreateCompatibleDC(screen);
+    static const uint8_t zero_mask[32] = { 0 };
     HBITMAP color_bmp = CreateCompatibleBitmap(screen, 16, 16);
-    HBITMAP mask_bmp = CreateBitmap(16, 16, 1, 1, NULL);
+    HBITMAP mask_bmp = CreateBitmap(16, 16, 1, 1, zero_mask);
     HGDIOBJ old = SelectObject(dc, color_bmp);
 
     HBRUSH br_bg = CreateSolidBrush(bg);
@@ -165,6 +166,7 @@ void bv_tray_set_state(int32_t active, int32_t phase_code, int32_t style_code, i
     g_wt.pill_visible = pill_visible ? 1 : 0;
     if (model_cstr) {
         strncpy(g_wt.model_label, model_cstr, sizeof(g_wt.model_label) - 1);
+        g_wt.model_label[sizeof(g_wt.model_label) - 1] = '\0';
     }
     if (changed) {
         g_wt.nid.hIcon = !act ? g_wt.icon_off : (phase_code == 1 ? g_wt.icon_rec : g_wt.icon_on);
